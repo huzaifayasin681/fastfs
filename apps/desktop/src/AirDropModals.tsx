@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { Check, Copy, FolderOpen, Plus, QrCode, Radio, Send, Upload, X } from "lucide-react";
 import type {
   PeerInfo,
@@ -221,10 +222,13 @@ export interface UploadedFeedItem {
 interface QrWebDropModalProps {
   info: WebDropInfo;
   uploadedFiles: UploadedFeedItem[];
+  receivedTexts: string[];
   selectedCount: number;
   requirePin: boolean;
   onTogglePin: (val: boolean) => void;
   onAddSelected: () => void;
+  onPushText: (text: string) => void;
+  onCopyText: (text: string) => void;
   onCopyUrl: () => void;
   onOpenDownloads: () => void;
   onStopSharing: () => void;
@@ -234,15 +238,19 @@ interface QrWebDropModalProps {
 export function QrWebDropModal({
   info,
   uploadedFiles,
+  receivedTexts,
   selectedCount,
   requirePin,
   onTogglePin,
   onAddSelected,
+  onPushText,
+  onCopyText,
   onCopyUrl,
   onOpenDownloads,
   onStopSharing,
   onClose,
 }: QrWebDropModalProps) {
+  const [textDraft, setTextDraft] = useState("");
   return (
     <div
       className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4"
@@ -384,6 +392,57 @@ export function QrWebDropModal({
               ))
             )}
           </div>
+        </div>
+
+        {/* LAN Clipboard / Text Share */}
+        <div className="space-y-1.5">
+          <span className="text-[11px] font-medium uppercase tracking-wider text-zinc-500">
+            LAN Clipboard / Text Share
+          </span>
+          <div className="flex items-center gap-1.5">
+            <input
+              type="text"
+              value={textDraft}
+              onChange={(e) => setTextDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && textDraft.trim()) {
+                  onPushText(textDraft.trim());
+                  setTextDraft("");
+                }
+              }}
+              placeholder="Send a link or snippet to connected phone..."
+              className="flex-1 h-8 px-2.5 rounded-md bg-[#09090b] border border-zinc-800 text-xs text-zinc-100 placeholder-zinc-500 outline-none focus:border-blue-500"
+            />
+            <button
+              type="button"
+              onClick={() => {
+                if (!textDraft.trim()) return;
+                onPushText(textDraft.trim());
+                setTextDraft("");
+              }}
+              className="h-8 px-3 rounded-md text-xs font-medium bg-[#2563eb] text-white hover:bg-[#1d4ed8] cursor-pointer"
+            >
+              Send
+            </button>
+          </div>
+          {receivedTexts.length > 0 && (
+            <div className="max-h-20 overflow-y-auto rounded-md bg-[#09090b] border border-zinc-800 p-2 space-y-1">
+              {receivedTexts.map((txt, idx) => (
+                <div key={idx} className="flex items-center justify-between gap-2 text-xs">
+                  <span className="truncate text-zinc-200 font-mono" title={txt}>
+                    {txt}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => onCopyText(txt)}
+                    className="px-1.5 py-0.5 rounded bg-zinc-800 text-[10px] text-zinc-300 hover:bg-zinc-700 shrink-0 cursor-pointer"
+                  >
+                    Copy
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
 
         <div className="flex justify-end gap-2 pt-1 border-t border-zinc-800">

@@ -28,6 +28,7 @@ import {
   FileText,
   Folder,
   FolderPlus,
+  GitBranch,
   HardDrive,
   Home,
   LayoutGrid,
@@ -74,6 +75,7 @@ import type {
   EngineInfo,
   FileEntry,
   FolderSummary,
+  GitRepoStatus,
   LocalNetworkInfo,
   PeerEvent,
   PeerInfo,
@@ -94,6 +96,12 @@ const LazyDiskUsageModal = lazy(() =>
 );
 const LazyDuplicateFinderModal = lazy(() =>
   import("./ToolsModals").then((m) => ({ default: m.DuplicateFinderModal })),
+);
+const LazyDiffModal = lazy(() =>
+  import("./ToolsModals").then((m) => ({ default: m.DiffModal })),
+);
+const LazyCryptoModal = lazy(() =>
+  import("./ToolsModals").then((m) => ({ default: m.CryptoModal })),
 );
 import {
   buildBreadcrumbs,
@@ -221,6 +229,7 @@ export default function App() {
   const [webDropInfo, setWebDropInfo] = useState<WebDropInfo | null>(null);
   const [webDropModalOpen, setWebDropModalOpen] = useState<boolean>(false);
   const [webDropUploads, setWebDropUploads] = useState<UploadedFeedItem[]>([]);
+  const [webDropTexts, setWebDropTexts] = useState<string[]>([]);
   const [webDropRequirePin, setWebDropRequirePin] = useState<boolean>(false);
 
   // Phase 11 Power Features: Tabs, Split Pane, Sorting, Grid/List, Preview, Global Search, Conflicts, Inline Rename, Disk Space
@@ -237,6 +246,12 @@ export default function App() {
   const [batchRenameOpen, setBatchRenameOpen] = useState<boolean>(false);
   const [diskUsageOpen, setDiskUsageOpen] = useState<boolean>(false);
   const [duplicatesOpen, setDuplicatesOpen] = useState<boolean>(false);
+  const [diffPair, setDiffPair] = useState<[FileEntry, FileEntry] | null>(null);
+  const [cryptoModal, setCryptoModal] = useState<{
+    mode: "encrypt" | "decrypt";
+    entry: FileEntry;
+  } | null>(null);
+  const [gitStatus, setGitStatus] = useState<GitRepoStatus | null>(null);
   const [bookmarks, setBookmarks] = useState<BookmarkItem[]>([]);
   const [dragOverPath, setDragOverPath] = useState<string | null>(null);
   const configLoadedRef = useRef<boolean>(false);
@@ -303,6 +318,9 @@ export default function App() {
         void invoke<DiskSpaceInfo>("get_disk_space", { path: listing.path })
           .then(setDiskSpaceInfo)
           .catch(() => {});
+        void invoke<GitRepoStatus | null>("get_git_status", { path: listing.path })
+          .then(setGitStatus)
+          .catch(() => setGitStatus(null));
 
         if (!preserveScroll) {
           setSelectedPaths(new Set());
@@ -471,6 +489,10 @@ export default function App() {
         const { file_name, bytes_written } = payload.FileUploaded;
         setWebDropUploads((prev) => [{ file_name, bytes_written }, ...prev]);
         showToast(`Phone uploaded "${file_name}"`);
+      } else if ("TextReceived" in payload) {
+        const txt = payload.TextReceived.text;
+        setWebDropTexts((prev) => [txt, ...prev]);
+        showToast("Received text snippet from phone");
       }
     }).then((fn) => cleanups.push(fn));
 
@@ -1348,6 +1370,8 @@ export default function App() {
     (entry: FileEntry) => {
       if (entry.is_dir) {
         navigateTo(entry.path);
+      } else if (entry.name.endsWith(".fastfs.enc")) {
+        setCryptoModal({ mode: "decrypt", entry });
       } else if (BUILTIN_VIEWER_EXTS.has(getFileExt(entry.name))) {
         setPreviewEntry(entry);
       } else {
@@ -2405,12 +2429,28 @@ export default function App() {
                             className="flex-1 bg-[#09090b] border border-sky-500 rounded px-1.5 py-0.5 text-xs text-zinc-100 outline-none"
                           />
                         ) : (
-                          <span
-                            className={`truncate ${entry.is_hidden ? "opacity-60" : ""}`}
-                            title={entry.name}
-                          >
-                            {entry.name}
-                          </span>
+                          <>
+                            <span
+                              className={`truncate ${entry.is_hidden ? "opacity-60" : ""}`}
+                              title={entry.name}
+                            >
+                              {entry.name}
+                            </span>
+                            {gitStatus?.statuses[entry.path] && (
+                              <span
+                                title={`Git status: ${gitStatus.statuses[entry.path]}`}
+                                className={`ml-1.5 px-1 rounded text-[10px] font-mono shrink-0 ${
+                                  gitStatus.statuses[entry.path] === "U"
+                                    ? "bg-emerald-500/15 text-emerald-400"
+                                    : gitStatus.statuses[entry.path] === "A"
+                                      ? "bg-blue-500/15 text-blue-400"
+                                      : "bg-amber-500/15 text-amber-400"
+                                }`}
+                              >
+                                {gitStatus.statuses[entry.path]}
+                              </span>
+                            )}
+                          </>
                         )}
                       </div>
                       <div className="text-right pr-4 font-mono text-xs text-zinc-400">
@@ -2582,6 +2622,18 @@ export default function App() {
               </span>
             </>
           )}
+          {gitStatus && (
+            <>
+              <span className="text-neutral-700">|</span>
+              <span
+                className="inline-flex items-center gap-1 font-mono text-neutral-300"
+                title={`Git repo: ${gitStatus.repo_root}`}
+              >
+                <GitBranch className="w-3 h-3 text-neutral-400" />
+                {gitStatus.branch}
+              </span>
+            </>
+          )}
           <div className="ml-auto flex items-center gap-3">
             {itemZoom !== 1 && (
               <button
@@ -2723,6 +2775,44 @@ export default function App() {
                   className="w-full px-3 py-1.5 flex items-center justify-between hover:bg-[#323235] cursor-pointer"
                 >
                   <span>Batch Rename ({selectedEntries.length})...</span>
+                </button>
+              )}
+              {selectedEntries.length === 2 &&
+                !selectedEntries[0].is_dir &&
+                !selectedEntries[1].is_dir && (
+                  <button
+                    onClick={() => {
+                      const pair: [FileEntry, FileEntry] = [
+                        selectedEntries[0],
+                        selectedEntries[1],
+                      ];
+                      setContextMenu(null);
+                      setDiffPair(pair);
+                    }}
+                    className="w-full px-3 py-1.5 flex items-center justify-between hover:bg-[#323235] cursor-pointer"
+                  >
+                    <span>Compare / Diff Files</span>
+                  </button>
+                )}
+              {!contextMenu.entry.is_dir && (
+                <button
+                  onClick={() => {
+                    const target = contextMenu.entry;
+                    setContextMenu(null);
+                    if (target) {
+                      setCryptoModal({
+                        mode: target.name.endsWith(".fastfs.enc") ? "decrypt" : "encrypt",
+                        entry: target,
+                      });
+                    }
+                  }}
+                  className="w-full px-3 py-1.5 flex items-center justify-between hover:bg-[#323235] cursor-pointer"
+                >
+                  <span>
+                    {contextMenu.entry.name.endsWith(".fastfs.enc")
+                      ? "Decrypt File..."
+                      : "Encrypt with Password..."}
+                  </span>
                 </button>
               )}
               {selectedImagePaths.length > 0 && (
@@ -3108,6 +3198,7 @@ export default function App() {
         <QrWebDropModal
           info={webDropInfo}
           uploadedFiles={webDropUploads}
+          receivedTexts={webDropTexts}
           selectedCount={selectedEntries.length}
           requirePin={webDropRequirePin}
           onTogglePin={(val) => {
@@ -3115,6 +3206,15 @@ export default function App() {
             void handleOpenWebDrop(undefined, val);
           }}
           onAddSelected={() => void handleOpenWebDrop()}
+          onPushText={(txt) => {
+            void invoke("set_web_drop_text", { text: txt })
+              .then(() => showToast("Sent text snippet to connected phone"))
+              .catch((err) => setErrorMsg(String(err)));
+          }}
+          onCopyText={(txt) => {
+            void navigator.clipboard?.writeText(txt);
+            showToast("Copied text snippet to clipboard");
+          }}
           onCopyUrl={() => {
             void navigator.clipboard?.writeText(webDropInfo.url);
             showToast("Copied Web Drop URL to clipboard");
@@ -3187,6 +3287,33 @@ export default function App() {
               void loadDirectory(currentPath, includeHidden, false, true);
             }}
             onClose={() => setDuplicatesOpen(false)}
+          />
+        </Suspense>
+      )}
+
+      {diffPair && (
+        <Suspense fallback={null}>
+          <LazyDiffModal
+            fileA={diffPair[0]}
+            fileB={diffPair[1]}
+            onClose={() => setDiffPair(null)}
+          />
+        </Suspense>
+      )}
+
+      {cryptoModal && (
+        <Suspense fallback={null}>
+          <LazyCryptoModal
+            mode={cryptoModal.mode}
+            entry={cryptoModal.entry}
+            onDone={(outPath) => {
+              const name = outPath.split("/").pop() ?? outPath;
+              const verb = cryptoModal.mode === "encrypt" ? "Encrypted" : "Decrypted";
+              setCryptoModal(null);
+              showToast(`${verb} → ${name}`);
+              void loadDirectory(currentPath, includeHidden, false, true);
+            }}
+            onClose={() => setCryptoModal(null)}
           />
         </Suspense>
       )}

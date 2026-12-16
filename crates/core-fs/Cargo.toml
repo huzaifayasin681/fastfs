@@ -9,6 +9,7 @@ license.workspace = true
 ignore = { workspace = true }
 libc = "0.2"
 rayon = { workspace = true }
+ring = "0.17"
 serde = { workspace = true }
 sha2 = { workspace = true }
 tar = { workspace = true }

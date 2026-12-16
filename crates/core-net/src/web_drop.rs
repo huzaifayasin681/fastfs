@@ -55,6 +55,9 @@ pub enum WebDropEvent {
         item_name: String,
         bytes_sent: u64,
     },
+    TextReceived {
+        text: String,
+    },
 }
 
 /// Public connection details and QR SVG for an active Web Drop session.
@@ -74,6 +77,7 @@ struct WebDropState {
     device_name: String,
     save_dir: PathBuf,
     shared_items: RwLock<Vec<SharedEntry>>,
+    shared_text: RwLock<Option<String>>,
     event_tx: broadcast::Sender<WebDropEvent>,
 }
 
@@ -113,6 +117,17 @@ impl WebDropHandle {
             *guard = entries;
         }
         Ok(self.info())
+    }
+
+    /// Updates the text/clipboard snippet visible on connected phones.
+    pub fn set_shared_text(&self, text: String) {
+        if let Ok(mut guard) = self.state.shared_text.write() {
+            *guard = if text.trim().is_empty() {
+                None
+            } else {
+                Some(text)
+            };
+        }
     }
 
     /// Subscribes to live [`WebDropEvent`] upload/download notifications.
@@ -371,8 +386,52 @@ fn render_mobile_page(state: &WebDropState) -> String {
     <h2>Download from Computer</h2>
     {items_html}
   </div>
+  <div class="card">
+    <h2>Clipboard / Text Share</h2>
+    <div id="pcTextBox" style="display:none;margin-bottom:10px;padding:10px;border-radius:8px;background:#1e1e21;border:1px solid #333338;">
+      <div style="font-size:11px;color:#8e8e93;margin-bottom:4px">From Computer</div>
+      <div id="pcTextVal" style="font-size:13px;word-break:break-word;white-space:pre-wrap;color:#ececee;"></div>
+      <button class="btn" type="button" id="copyPcBtn" style="margin-top:8px;padding:5px 12px;font-size:12px">Copy Text</button>
+    </div>
+    <textarea id="noteInput" rows="2" placeholder="Paste a link or note to send to computer..." style="width:100%;padding:8px 10px;border-radius:8px;background:#1e1e21;border:1px solid #333338;color:#ececee;font-size:13px;font-family:inherit;resize:vertical;"></textarea>
+    <div style="display:flex;align-items:center;justify-content:space-between;margin-top:6px;">
+      <span id="noteStatus" style="font-size:11px;color:#8e8e93;"></span>
+      <button class="btn" type="button" id="sendNoteBtn" style="margin-top:0;padding:6px 14px;font-size:12px">Send Text</button>
+    </div>
+  </div>
 </div>
 <script>
+  const noteInput = document.getElementById('noteInput');
+  const noteStatus = document.getElementById('noteStatus');
+  document.getElementById('sendNoteBtn').onclick = async () => {{
+    const txt = noteInput.value.trim();
+    if (!txt) return;
+    const pinEl = document.getElementById('pinInput');
+    const headers = {{ 'Content-Type': 'application/json' }};
+    if (pinEl && pinEl.value.trim()) headers['X-FastFS-Pin'] = pinEl.value.trim();
+    const res = await fetch('/{token}/text', {{ method: 'POST', headers, body: JSON.stringify({{ text: txt }}) }});
+    if (res.ok) {{ noteInput.value = ''; noteStatus.textContent = 'Sent to computer!'; }}
+    else {{ noteStatus.textContent = 'Failed (' + res.status + ')'; }}
+  }};
+  async function refreshPcText() {{
+    try {{
+      const res = await fetch('/{token}/text');
+      if (!res.ok) return;
+      const data = await res.json();
+      const box = document.getElementById('pcTextBox');
+      if (data && data.text) {{
+        document.getElementById('pcTextVal').textContent = data.text;
+        box.style.display = 'block';
+        document.getElementById('copyPcBtn').onclick = () => {{
+          navigator.clipboard?.writeText(data.text);
+          document.getElementById('copyPcBtn').textContent = 'Copied!';
+          setTimeout(() => document.getElementById('copyPcBtn').textContent = 'Copy Text', 1500);
+        }};
+      }}
+    }} catch (_) {{}}
+  }}
+  refreshPcText();
+  setInterval(refreshPcText, 3000);
   const input = document.getElementById('fileInput');
   const drop = document.getElementById('drop');
   const pbar = document.getElementById('pbar');
@@ -729,6 +788,42 @@ async fn handle_download(
     (headers, Body::from_stream(stream)).into_response()
 }
 
+#[derive(Deserialize)]
+struct TextSharePayload {
+    text: String,
+}
+
+async fn handle_post_text(
+    AxumPath(token): AxumPath<String>,
+    State(state): State<Arc<WebDropState>>,
+    headers: HeaderMap,
+    Json(payload): Json<TextSharePayload>,
+) -> Response {
+    if token != state.token {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if !check_pin(&state, &headers, None) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let text = payload.text.trim().to_string();
+    if text.is_empty() || text.len() > 64 * 1024 {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let _ = state.event_tx.send(WebDropEvent::TextReceived { text });
+    StatusCode::OK.into_response()
+}
+
+async fn handle_get_text(
+    AxumPath(token): AxumPath<String>,
+    State(state): State<Arc<WebDropState>>,
+) -> Response {
+    if token != state.token {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let text = state.shared_text.read().ok().and_then(|g| g.clone());
+    Json(serde_json::json!({ "text": text })).into_response()
+}
+
 /// Starts an embedded Axum HTTP + QR Web Drop server (no PIN).
 pub async fn start_web_drop(
     bind_ip: IpAddr,
@@ -790,6 +885,7 @@ pub async fn start_web_drop_with_pin(
         device_name,
         save_dir,
         shared_items: RwLock::new(build_shared_entries(&initial_shared_paths)),
+        shared_text: RwLock::new(None),
         event_tx,
     });
 
@@ -798,6 +894,7 @@ pub async fn start_web_drop_with_pin(
         .route("/{token}/upload", post(handle_upload))
         .route("/{token}/upload-raw", put(handle_upload_raw))
         .route("/{token}/download/{idx}", get(handle_download))
+        .route("/{token}/text", get(handle_get_text).post(handle_post_text))
         .layer(DefaultBodyLimit::disable())
         .with_state(Arc::clone(&state));
 

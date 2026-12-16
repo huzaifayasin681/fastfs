@@ -10,11 +10,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use core_fs::{
-    ArchiveReport, ConflictPolicy, CopyOptions, CopyReport, DiskSpaceInfo, DiskUsageReport,
-    DuplicateReport, EngineInfo, FileEntry, IndexStats, ScanOptions, SearchIndex, SearchResponse,
-    TransferProgress, analyze_disk_usage as core_analyze_disk_usage, batch_rename, compress_to_zip,
-    compute_sha256, copy_directory, deduplicate_path, delete_permanent, disk_space,
-    extract_archive, find_duplicates, list_dir_immediate, move_path, scan_directory,
+    ArchiveReport, ConflictPolicy, ContentSearchResponse, CopyOptions, CopyReport, DiskSpaceInfo,
+    DiskUsageReport, DuplicateReport, EngineInfo, FileEntry, IndexStats, ScanOptions, SearchIndex,
+    SearchResponse, TransferProgress, analyze_disk_usage as core_analyze_disk_usage, batch_rename,
+    compress_to_zip, compute_sha256, copy_directory, decrypt_file, deduplicate_path,
+    delete_permanent, disk_space, encrypt_file, extract_archive, find_duplicates,
+    list_dir_immediate, move_path, scan_directory, search_file_contents as core_search_contents,
 };
 use core_media::{
     ConvertOptions, ConvertReport, OutputImageFormat, convert_images_batch, images_to_pdf,
@@ -1434,6 +1435,179 @@ pub async fn find_duplicate_files(
     })
     .await
     .map_err(|e| format!("find_duplicate_files worker panicked: {e}"))?
+}
+
+/// Git repository branch & per-file status badges for the current directory.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GitRepoStatus {
+    pub branch: String,
+    pub repo_root: String,
+    pub statuses: HashMap<String, String>,
+}
+
+/// Detects Git branch and modified/untracked file statuses off the UI thread.
+#[tauri::command]
+pub async fn get_git_status(path: String) -> Result<Option<GitRepoStatus>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let dir = PathBuf::from(&path);
+        if !dir.is_dir() {
+            return Ok(None);
+        }
+        let root_out = match std::process::Command::new("git")
+            .args(["rev-parse", "--show-toplevel"])
+            .current_dir(&dir)
+            .output()
+        {
+            Ok(o) if o.status.success() => o,
+            _ => return Ok(None),
+        };
+        let repo_root = String::from_utf8_lossy(&root_out.stdout).trim().to_string();
+        if repo_root.is_empty() {
+            return Ok(None);
+        }
+
+        let branch = std::process::Command::new("git")
+            .args(["rev-parse", "--abbrev-ref", "HEAD"])
+            .current_dir(&dir)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|b| !b.is_empty())
+            .unwrap_or_else(|| "HEAD".to_string());
+
+        let status_out = std::process::Command::new("git")
+            .args(["status", "--porcelain", "--untracked-files=normal"])
+            .current_dir(&repo_root)
+            .output()
+            .ok()
+            .filter(|o| o.status.success());
+
+        let mut statuses = HashMap::new();
+        if let Some(out) = status_out {
+            let root_path = Path::new(&repo_root);
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                if line.len() < 4 {
+                    continue;
+                }
+                let code = &line[..2];
+                let raw_rel = line[3..].trim().trim_matches('"');
+                let rel = raw_rel.split(" -> ").last().unwrap_or(raw_rel);
+                let badge = if code == "??" {
+                    "U"
+                } else if code.contains('M') {
+                    "M"
+                } else if code.contains('A') {
+                    "A"
+                } else if code.contains('D') {
+                    "D"
+                } else if code.contains('R') {
+                    "R"
+                } else {
+                    "M"
+                };
+                let abs = root_path.join(rel.trim_end_matches('/'));
+                statuses.insert(abs.to_string_lossy().into_owned(), badge.to_string());
+                let mut cur = abs.parent();
+                while let Some(parent) = cur {
+                    if !parent.starts_with(root_path) || parent == root_path {
+                        break;
+                    }
+                    statuses
+                        .entry(parent.to_string_lossy().into_owned())
+                        .or_insert_with(|| "M".to_string());
+                    cur = parent.parent();
+                }
+            }
+        }
+
+        Ok(Some(GitRepoStatus {
+            branch,
+            repo_root,
+            statuses,
+        }))
+    })
+    .await
+    .map_err(|e| format!("get_git_status worker panicked: {e}"))?
+}
+
+/// Parallel `ripgrep`-style text search inside non-binary files under `root`.
+#[tauri::command]
+pub async fn search_file_contents(
+    root: String,
+    query: String,
+    limit: Option<usize>,
+) -> Result<ContentSearchResponse, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        core_search_contents(Path::new(&root), &query, limit.unwrap_or(80))
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("search_file_contents worker panicked: {e}"))?
+}
+
+/// Encrypts a file with AES-256-GCM + PBKDF2 into `<file>.fastfs.enc`.
+#[tauri::command]
+pub async fn encrypt_file_cmd(path: String, password: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        encrypt_file(Path::new(&path), &password)
+            .map(|p| p.to_string_lossy().into_owned())
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("encrypt_file worker panicked: {e}"))?
+}
+
+/// Decrypts a `.fastfs.enc` file after verifying its GCM authentication tag.
+#[tauri::command]
+pub async fn decrypt_file_cmd(path: String, password: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        decrypt_file(Path::new(&path), &password)
+            .map(|p| p.to_string_lossy().into_owned())
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("decrypt_file worker panicked: {e}"))?
+}
+
+/// Updates the shared text/clipboard snippet pushed to phones on the active QR Web Drop session.
+#[tauri::command]
+pub fn set_web_drop_text(text: String, state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    let guard = state
+        .web_drop
+        .lock()
+        .map_err(|_| "failed to lock web_drop state".to_string())?;
+    if let Some(ref handle) = *guard {
+        handle.set_shared_text(text);
+        Ok(())
+    } else {
+        Err("QR Web Drop is not currently running".to_string())
+    }
+}
+
+/// Reads two text files (bounded to 256 KB each) for the built-in side-by-side Diff Viewer.
+#[tauri::command]
+pub async fn read_files_for_diff(
+    path_a: String,
+    path_b: String,
+) -> Result<(String, String), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        use std::io::Read as _;
+        const MAX_DIFF_BYTES: usize = 256 * 1024;
+        let read_bounded = |p: &str| -> Result<String, String> {
+            let mut f = fs::File::open(p).map_err(|e| format!("cannot open {p}: {e}"))?;
+            let mut buf = vec![0u8; MAX_DIFF_BYTES];
+            let n = f.read(&mut buf).map_err(|e| format!("read failed: {e}"))?;
+            buf.truncate(n);
+            if buf[..buf.len().min(4096)].contains(&0) {
+                return Err(format!("{p} appears to be a binary file"));
+            }
+            Ok(String::from_utf8_lossy(&buf).into_owned())
+        };
+        Ok((read_bounded(&path_a)?, read_bounded(&path_b)?))
+    })
+    .await
+    .map_err(|e| format!("read_files_for_diff worker panicked: {e}"))?
 }
 
 /// Returns an optional initial directory passed via CLI argument (`fastfs /path` or `file:///path`).

@@ -6,8 +6,8 @@
   <p>
     <img src="https://img.shields.io/badge/Rust-Edition%202024-orange?logo=rust" alt="Rust Edition 2024" />
     <img src="https://img.shields.io/badge/Tauri-v2-24C8DB?logo=tauri" alt="Tauri v2" />
-    <img src="https://img.shields.io/badge/Linux%20.deb-7.38%20MiB-2563eb" alt="Linux .deb size" />
-    <img src="https://img.shields.io/badge/Tests-54%2F54%20Passing-22c55e" alt="Tests Passing" />
+    <img src="https://img.shields.io/badge/Linux%20.deb-7.45%20MiB-2563eb" alt="Linux .deb size" />
+    <img src="https://img.shields.io/badge/Tests-56%2F56%20Passing-22c55e" alt="Tests Passing" />
     <img src="https://img.shields.io/badge/License-MIT-blue" alt="MIT License" />
   </p>
 </div>
@@ -59,13 +59,14 @@ Measured on Ubuntu Linux (`x86_64`, 8 logical cores, Rust `1.99.1`, `lto = "thin
 ### High-Speed File Management
 - **Parallel Copy & `.gitignore`-Aware Paste:** Multi-threaded `rayon` engine using Linux `copy_file_range` zero-copy with live streaming progress, cancellation, and conflict resolution (*Replace / Skip / Keep Both*).
 - **Daily-Driver Desktop UX:** Multi-tabs (`Ctrl+T`), Split Pane (`F3`), Inspector (`Ctrl+I`), List & Thumbnail Grid views, Drag-and-Drop, Marquee drag-selection, inline rename (`F2`), Undo/Redo (`Ctrl+Z`), OS Trash, Pinned Bookmarks, and debounced `inotify` live auto-refresh.
-- **Instant Search:** Type-to-Search in the current folder + sub-5ms in-memory recursive **Global Search** (`Ctrl+K`).
-- **Built-in Power Tools:**
+- **Instant Search (`Ctrl+K`):** Type-to-Search in the current folder, sub-5ms recursive filename search, plus **Parallel Content Search** (*Inside Files* mode, `ripgrep`-style respecting `.gitignore` and skipping binaries).
+- **Developer & Security Power Tools:**
+  - **Git Status Badges & Branch Pill** — auto-detects Git repos, shows active branch and `M`/`U`/`A` file indicators off-thread.
+  - **Built-in File Diff Viewer** — select any 2 files → Right-click → *Compare / Diff Files*.
+  - **Authenticated File Encryption (`.fastfs.enc`)** — PBKDF2-HMAC-SHA256 + AES-256-GCM one-click file lock/unlock.
   - **Disk Usage Analyzer** — parallel subfolder size breakdown + Top 20 Largest Files.
   - **3-Stage Duplicate File Finder** — size grouping → 8 KB partial hash → parallel SHA-256 verification with one-click Trash Extras.
-  - **Batch Rename** — Find/Replace, Prefix/Suffix, sequential numbering with live preview.
-  - **Built-in Compress & Extract** — `.zip` compression and Zip-Slip-safe `.zip`/`.tar` extraction.
-  - **Open Terminal Here** & **Open in VS Code / Cursor**.
+  - **Batch Rename**, **Built-in ZIP/TAR Compress & Extract**, **Open Terminal Here** & **Open in VS Code / Cursor**.
 
 ### Zero-Compromise Built-in Viewer & Parallel Image Converter
 - **Direct Disk Streaming (No Base64 IPC):** Images, PDFs, audio, and video stream directly via Tauri's asset protocol.
@@ -74,7 +75,7 @@ Measured on Ubuntu Linux (`x86_64`, 8 logical cores, Rust `1.99.1`, `lto = "thin
 
 ### LAN AirDrop & Zero-Install Mobile QR Drop
 - **Zero-Config LAN AirDrop:** Automatic mDNS peer discovery (`_fastfs._udp.local.`) + encrypted **QUIC (TLS 1.3)** streaming Zstd `tar` transfers with interactive Accept/Decline consent modal.
-- **Zero-Install Mobile QR Web Drop:** Scan a QR code from any iPhone or Android browser on the same Wi-Fi (or offline hotspot) to upload multi-GB files via raw binary streaming (optional 4-digit PIN) or download folders as native `.zip` archives.
+- **Zero-Install Mobile QR Web Drop:** Scan a QR code from any iPhone or Android browser on the same Wi-Fi (or offline hotspot) to upload multi-GB files via raw binary streaming (optional 4-digit PIN), download folders as native `.zip` archives, or exchange **LAN Clipboard / Text Snippets** instantaneously.
 
 ---
 

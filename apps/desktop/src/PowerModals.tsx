@@ -21,6 +21,7 @@ import {
 } from "lucide-react";
 import type {
   ConflictPolicy,
+  ContentSearchResponse,
   FileEntry,
   FilePreview,
   IndexStats,
@@ -447,10 +448,13 @@ export function GlobalSearchModal({
   onJumpToEntry,
   onClose,
 }: GlobalSearchModalProps) {
+  const [mode, setMode] = useState<"name" | "content">("name");
   const [query, setQuery] = useState("");
   const [indexing, setIndexing] = useState(false);
+  const [searchingContent, setSearchingContent] = useState(false);
   const [stats, setStats] = useState<IndexStats | null>(null);
   const [result, setResult] = useState<SearchResponse | null>(null);
+  const [contentResult, setContentResult] = useState<ContentSearchResponse | null>(null);
 
   const rebuildIndex = async () => {
     setIndexing(true);
@@ -473,16 +477,38 @@ export function GlobalSearchModal({
   useEffect(() => {
     if (!query.trim()) {
       setResult(null);
+      setContentResult(null);
       return;
     }
     let active = true;
-    void invoke<SearchResponse>("query_search_index", { query, limit: 50 }).then((res) => {
-      if (active) setResult(res);
-    });
+    if (mode === "name") {
+      void invoke<SearchResponse>("query_search_index", { query, limit: 50 }).then((res) => {
+        if (active) setResult(res);
+      });
+    } else {
+      const timer = setTimeout(() => {
+        setSearchingContent(true);
+        void invoke<ContentSearchResponse>("search_file_contents", {
+          root: rootPath,
+          query,
+          limit: 60,
+        })
+          .then((res) => {
+            if (active) setContentResult(res);
+          })
+          .finally(() => {
+            if (active) setSearchingContent(false);
+          });
+      }, 180);
+      return () => {
+        active = false;
+        clearTimeout(timer);
+      };
+    }
     return () => {
       active = false;
     };
-  }, [query, stats]);
+  }, [mode, query, rootPath, stats]);
 
   return (
     <div
@@ -493,58 +519,125 @@ export function GlobalSearchModal({
         onClick={(e) => e.stopPropagation()}
         className="w-[620px] max-w-full rounded-xl bg-[#18181b] border border-zinc-700 shadow-2xl overflow-hidden"
       >
-        <div className="px-3.5 py-2.5 border-b border-zinc-800 flex items-center gap-2.5">
-          <Search className="w-4 h-4 text-sky-400 shrink-0" />
+        <div className="px-3.5 py-2.5 border-b border-[#333336] flex items-center gap-2">
+          <Search className="w-4 h-4 text-neutral-400 shrink-0" />
           <input
             type="text"
             autoFocus
-            placeholder={`Instant search inside ${rootPath}...`}
+            placeholder={
+              mode === "name"
+                ? `Search filenames in ${rootPath}...`
+                : `Search text inside files in ${rootPath}...`
+            }
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === "Escape") onClose();
-              if (e.key === "Enter" && result?.matches[0]) {
+              if (e.key === "Enter" && mode === "name" && result?.matches[0]) {
                 onJumpToEntry(result.matches[0]);
                 onClose();
               }
             }}
-            className="flex-1 bg-transparent text-sm text-zinc-100 placeholder-zinc-500 outline-none"
+            className="flex-1 bg-transparent text-sm text-neutral-100 placeholder-neutral-500 outline-none"
           />
+          <div className="flex items-center gap-1 shrink-0 bg-[#1e1e1e] p-0.5 rounded-md border border-[#333336]">
+            <button
+              onClick={() => setMode("name")}
+              className={`px-2 py-0.5 rounded text-[11px] cursor-pointer ${
+                mode === "name" ? "bg-[#2563eb] text-white" : "text-neutral-400 hover:text-neutral-200"
+              }`}
+            >
+              Names
+            </button>
+            <button
+              onClick={() => setMode("content")}
+              className={`px-2 py-0.5 rounded text-[11px] cursor-pointer ${
+                mode === "content" ? "bg-[#2563eb] text-white" : "text-neutral-400 hover:text-neutral-200"
+              }`}
+            >
+              Inside Files
+            </button>
+          </div>
           <button
             onClick={() => void rebuildIndex()}
             disabled={indexing}
             title="Re-index folder"
-            className="p-1 rounded text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800 cursor-pointer"
+            className="p-1 rounded text-neutral-400 hover:text-neutral-100 hover:bg-[#323235] cursor-pointer"
           >
-            <RefreshCw className={`w-3.5 h-3.5 ${indexing ? "animate-spin text-sky-400" : ""}`} />
+            <RefreshCw className={`w-3.5 h-3.5 ${indexing ? "animate-spin" : ""}`} />
           </button>
-          <button onClick={onClose} className="text-zinc-500 hover:text-zinc-200 cursor-pointer">
+          <button onClick={onClose} className="text-neutral-500 hover:text-neutral-200 cursor-pointer">
             <X className="w-4 h-4" />
           </button>
         </div>
 
-        <div className="px-3.5 py-1.5 bg-[#121216] border-b border-zinc-800/80 flex items-center justify-between text-[11px] font-mono text-zinc-400">
+        <div className="px-3.5 py-1.5 bg-[#1e1e1e] border-b border-[#333336] flex items-center justify-between text-[11px] font-mono text-neutral-400">
           <span>
-            {indexing
-              ? "Building parallel Rust search index..."
-              : stats
-                ? `Indexed ${stats.total_entries.toLocaleString()} items in ${stats.build_ms.toFixed(1)} ms`
-                : "Ready"}
+            {mode === "content"
+              ? searchingContent
+                ? "Searching file contents in parallel..."
+                : contentResult
+                  ? `Searched ${contentResult.files_searched.toLocaleString()} files in ${contentResult.elapsed_ms.toFixed(1)} ms`
+                  : "Parallel grep (respects .gitignore)"
+              : indexing
+                ? "Building parallel Rust search index..."
+                : stats
+                  ? `Indexed ${stats.total_entries.toLocaleString()} items in ${stats.build_ms.toFixed(1)} ms`
+                  : "Ready"}
           </span>
-          {result && (
-            <span className="text-emerald-400">
+          {mode === "name" && result && (
+            <span className="text-neutral-300">
               {result.matches.length} hits in {result.elapsed_ms.toFixed(2)} ms
             </span>
           )}
+          {mode === "content" && contentResult && (
+            <span className="text-neutral-300">{contentResult.matches.length} line hits</span>
+          )}
         </div>
 
-        <div className="max-h-96 overflow-y-auto divide-y divide-zinc-800/60">
+        <div className="max-h-96 overflow-y-auto divide-y divide-[#2a2a2d]">
           {!query.trim() ? (
-            <div className="p-6 text-center text-xs text-zinc-500">
-              Type any filename or multi-word path query (e.g. &quot;components tsx&quot;)
+            <div className="p-6 text-center text-xs text-neutral-500">
+              {mode === "name"
+                ? 'Type any filename or multi-word path query (e.g. "components tsx")'
+                : 'Type any text or code snippet to search inside files (e.g. "copy_file_range")'}
             </div>
+          ) : mode === "content" ? (
+            contentResult && contentResult.matches.length === 0 ? (
+              <div className="p-6 text-center text-xs text-neutral-500">No text matches found</div>
+            ) : (
+              contentResult?.matches.map((hit, idx) => (
+                <button
+                  key={`${hit.path}:${hit.line_number}:${idx}`}
+                  onClick={() => {
+                    onJumpToEntry({
+                      path: hit.path,
+                      name: hit.file_name,
+                      is_dir: false,
+                      is_symlink: false,
+                      size_bytes: 0,
+                      modified_unix_secs: null,
+                      is_hidden: false,
+                    });
+                    onClose();
+                  }}
+                  className="w-full px-3.5 py-2 text-left hover:bg-[#2a2d34] cursor-pointer space-y-0.5"
+                >
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <span className="font-medium text-neutral-100 truncate">{hit.file_name}</span>
+                    <span className="font-mono text-[10px] text-neutral-400 shrink-0">
+                      Line {hit.line_number}
+                    </span>
+                  </div>
+                  <div className="text-[11px] font-mono text-neutral-300 truncate">
+                    {hit.line_text}
+                  </div>
+                  <div className="text-[10px] font-mono text-neutral-500 truncate">{hit.path}</div>
+                </button>
+              ))
+            )
           ) : result && result.matches.length === 0 ? (
-            <div className="p-6 text-center text-xs text-zinc-500">No matches found</div>
+            <div className="p-6 text-center text-xs text-neutral-500">No matches found</div>
           ) : (
             result?.matches.map((entry) => (
               <button
@@ -553,19 +646,19 @@ export function GlobalSearchModal({
                   onJumpToEntry(entry);
                   onClose();
                 }}
-                className="w-full px-3.5 py-2 flex items-center gap-2.5 text-left hover:bg-sky-500/15 cursor-pointer"
+                className="w-full px-3.5 py-2 flex items-center gap-2.5 text-left hover:bg-[#2a2d34] cursor-pointer"
               >
                 {entry.is_dir ? (
-                  <Folder className="w-4 h-4 text-sky-400 shrink-0" />
+                  <Folder className="w-4 h-4 text-[#5b9bd5] shrink-0" />
                 ) : (
-                  <File className="w-4 h-4 text-zinc-400 shrink-0" />
+                  <File className="w-4 h-4 text-neutral-400 shrink-0" />
                 )}
                 <div className="min-w-0 flex-1">
-                  <div className="text-xs font-medium text-zinc-100 truncate">{entry.name}</div>
-                  <div className="text-[10px] font-mono text-zinc-500 truncate">{entry.path}</div>
+                  <div className="text-xs font-medium text-neutral-100 truncate">{entry.name}</div>
+                  <div className="text-[10px] font-mono text-neutral-500 truncate">{entry.path}</div>
                 </div>
                 {!entry.is_dir && (
-                  <span className="text-[10px] font-mono text-zinc-400 shrink-0">
+                  <span className="text-[10px] font-mono text-neutral-400 shrink-0">
                     {formatBytes(entry.size_bytes)}
                   </span>
                 )}

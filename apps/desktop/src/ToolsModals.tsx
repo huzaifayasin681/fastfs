@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { Copy, File, Folder, HardDrive, Pencil, Trash2, X } from "lucide-react";
+import { Copy, File, FileDiff, Folder, HardDrive, Lock, Pencil, Trash2, Unlock, X } from "lucide-react";
 import type { DiskUsageReport, DuplicateReport, FileEntry } from "./types";
 import { formatBytes } from "./utils";
 
@@ -506,6 +506,248 @@ export function DuplicateFinderModal({
           )}
         </div>
       </div>
+    </div>
+  );
+}
+
+interface DiffLine {
+  kind: "same" | "add" | "del";
+  text: string;
+}
+
+function computeLineDiff(aText: string, bText: string): DiffLine[] {
+  const a = aText.split("\n").slice(0, 1500);
+  const b = bText.split("\n").slice(0, 1500);
+  const n = a.length;
+  const m = b.length;
+
+  // Fast fallback for very large files to keep UI instant
+  if (n * m > 400_000) {
+    const out: DiffLine[] = [];
+    const maxLen = Math.max(n, m);
+    for (let i = 0; i < maxLen; i++) {
+      if (i < n && i < m && a[i] === b[i]) {
+        out.push({ kind: "same", text: a[i] });
+      } else {
+        if (i < n) out.push({ kind: "del", text: a[i] });
+        if (i < m) out.push({ kind: "add", text: b[i] });
+      }
+    }
+    return out;
+  }
+
+  const dp: Uint32Array[] = Array.from({ length: n + 1 }, () => new Uint32Array(m + 1));
+  for (let i = n - 1; i >= 0; i--) {
+    for (let j = m - 1; j >= 0; j--) {
+      dp[i][j] = a[i] === b[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+    }
+  }
+
+  const out: DiffLine[] = [];
+  let i = 0;
+  let j = 0;
+  while (i < n && j < m) {
+    if (a[i] === b[j]) {
+      out.push({ kind: "same", text: a[i] });
+      i++;
+      j++;
+    } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+      out.push({ kind: "del", text: a[i] });
+      i++;
+    } else {
+      out.push({ kind: "add", text: b[j] });
+      j++;
+    }
+  }
+  while (i < n) out.push({ kind: "del", text: a[i++] });
+  while (j < m) out.push({ kind: "add", text: b[j++] });
+  return out;
+}
+
+interface DiffModalProps {
+  fileA: FileEntry;
+  fileB: FileEntry;
+  onClose: () => void;
+}
+
+export function DiffModal({ fileA, fileB, onClose }: DiffModalProps) {
+  const [lines, setLines] = useState<DiffLine[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    setLoading(true);
+    setError(null);
+    void invoke<[string, string]>("read_files_for_diff", {
+      pathA: fileA.path,
+      pathB: fileB.path,
+    })
+      .then(([a, b]) => {
+        if (active) setLines(computeLineDiff(a, b));
+      })
+      .catch((err) => {
+        if (active) setError(String(err));
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [fileA.path, fileB.path]);
+
+  const added = lines.filter((l) => l.kind === "add").length;
+  const removed = lines.filter((l) => l.kind === "del").length;
+
+  return (
+    <div
+      className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-5"
+      onClick={onClose}
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="w-[880px] max-w-full h-[84vh] flex flex-col rounded-xl bg-[#252526] border border-[#3a3a3d] shadow-2xl overflow-hidden text-neutral-200"
+      >
+        <div className="px-4 py-3 border-b border-[#333336] flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2 min-w-0">
+            <FileDiff className="w-4 h-4 text-neutral-400 shrink-0" />
+            <div className="min-w-0">
+              <h2 className="text-sm font-semibold text-neutral-100 truncate">
+                {fileA.name} ↔ {fileB.name}
+              </h2>
+              {!loading && !error && (
+                <p className="text-[11px] font-mono text-neutral-400">
+                  <span className="text-emerald-400">+{added}</span>{" "}
+                  <span className="text-red-400">-{removed}</span>{" "}
+                  {added === 0 && removed === 0 ? "• Identical files" : ""}
+                </p>
+              )}
+            </div>
+          </div>
+          <button onClick={onClose} className="text-neutral-400 hover:text-neutral-100 cursor-pointer">
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        <div className="flex-1 overflow-auto bg-[#181818] font-mono text-xs leading-relaxed">
+          {loading ? (
+            <div className="text-neutral-400 text-center py-12">Computing diff...</div>
+          ) : error ? (
+            <div className="text-red-400 text-center py-12">{error}</div>
+          ) : (
+            lines.map((line, idx) => (
+              <div
+                key={idx}
+                className={`px-4 py-0.5 whitespace-pre-wrap break-words ${
+                  line.kind === "add"
+                    ? "bg-emerald-500/15 text-emerald-200"
+                    : line.kind === "del"
+                      ? "bg-red-500/15 text-red-200"
+                      : "text-neutral-400"
+                }`}
+              >
+                <span className="inline-block w-5 select-none opacity-70">
+                  {line.kind === "add" ? "+" : line.kind === "del" ? "-" : " "}
+                </span>
+                {line.text}
+              </div>
+            ))
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+interface CryptoModalProps {
+  mode: "encrypt" | "decrypt";
+  entry: FileEntry;
+  onDone: (outPath: string) => void;
+  onClose: () => void;
+}
+
+export function CryptoModal({ mode, entry, onDone, onClose }: CryptoModalProps) {
+  const [password, setPassword] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!password) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const cmd = mode === "encrypt" ? "encrypt_file_cmd" : "decrypt_file_cmd";
+      const outPath = await invoke<string>(cmd, { path: entry.path, password });
+      onDone(outPath);
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4"
+      onClick={onClose}
+    >
+      <form
+        onSubmit={(e) => void handleSubmit(e)}
+        onClick={(e) => e.stopPropagation()}
+        className="w-[400px] max-w-full rounded-xl bg-[#252526] border border-[#3a3a3d] shadow-2xl p-4 space-y-3 text-neutral-200"
+      >
+        <div className="flex items-center justify-between">
+          <div className="flex items-center gap-2 text-sm font-semibold text-neutral-100">
+            {mode === "encrypt" ? (
+              <Lock className="w-4 h-4 text-neutral-400" />
+            ) : (
+              <Unlock className="w-4 h-4 text-neutral-400" />
+            )}
+            <span>{mode === "encrypt" ? "Encrypt File (AES-256-GCM)" : "Decrypt File"}</span>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="text-neutral-400 hover:text-neutral-100 cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        <p className="text-xs text-neutral-400 truncate" title={entry.name}>
+          {entry.name}
+        </p>
+
+        <input
+          type="password"
+          autoFocus
+          value={password}
+          onChange={(e) => setPassword(e.target.value)}
+          placeholder={mode === "encrypt" ? "Choose a strong password..." : "Enter password..."}
+          className="w-full h-9 px-3 rounded-md bg-[#1e1e1e] border border-[#3a3a3d] text-sm text-neutral-100 outline-none focus:border-[#2563eb]"
+        />
+
+        {error && <div className="text-xs text-red-400">{error}</div>}
+
+        <div className="flex justify-end gap-2 pt-1">
+          <button
+            type="button"
+            onClick={onClose}
+            className="h-8 px-3 rounded-md text-xs bg-[#2d2d30] text-neutral-300 hover:bg-[#3a3a3d] cursor-pointer"
+          >
+            Cancel
+          </button>
+          <button
+            type="submit"
+            disabled={busy || !password}
+            className="h-8 px-3.5 rounded-md text-xs font-medium bg-[#2563eb] text-white hover:bg-[#1d4ed8] disabled:opacity-40 cursor-pointer"
+          >
+            {busy ? "Processing..." : mode === "encrypt" ? "Encrypt" : "Decrypt"}
+          </button>
+        </div>
+      </form>
     </div>
   );
 }

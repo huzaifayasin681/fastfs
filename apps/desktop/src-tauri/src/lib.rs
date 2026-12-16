@@ -215,6 +215,12 @@ pub fn run() {
             commands::batch_rename_items,
             commands::analyze_disk_usage,
             commands::find_duplicate_files,
+            commands::get_git_status,
+            commands::search_file_contents,
+            commands::encrypt_file_cmd,
+            commands::decrypt_file_cmd,
+            commands::set_web_drop_text,
+            commands::read_files_for_diff,
         ])
         .run(tauri::generate_context!())
         .expect("error while running FastFS desktop application");

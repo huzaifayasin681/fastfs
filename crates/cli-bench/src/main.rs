@@ -1143,6 +1143,9 @@ fn run_web_drop_cmd(
                 })) => {
                     println!("[DOWNLOADED] {} ({} bytes)", item_name, bytes_sent);
                 }
+                Ok(Ok(WebDropEvent::TextReceived { text })) => {
+                    println!("[TEXT] {}", text);
+                }
                 Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
                 Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => break,
                 Err(_) => continue,

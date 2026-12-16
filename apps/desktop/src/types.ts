@@ -119,7 +119,8 @@ export interface SharedEntry {
 
 export type WebDropEvent =
   | { FileUploaded: { file_name: string; saved_path: string; bytes_written: number } }
-  | { FileDownloaded: { item_name: string; bytes_sent: number } };
+  | { FileDownloaded: { item_name: string; bytes_sent: number } }
+  | { TextReceived: { text: string } };
 
 export interface WebDropInfo {
   url: string;
@@ -215,6 +216,26 @@ export interface DuplicateReport {
   duplicate_groups: DuplicateGroup[];
   total_duplicate_files: number;
   total_wasted_bytes: number;
+  elapsed_ms: number;
+}
+
+export interface GitRepoStatus {
+  branch: string;
+  repo_root: string;
+  statuses: Record<string, string>;
+}
+
+export interface ContentMatch {
+  path: string;
+  file_name: string;
+  line_number: number;
+  line_text: string;
+}
+
+export interface ContentSearchResponse {
+  query: string;
+  matches: ContentMatch[];
+  files_searched: number;
   elapsed_ms: number;
 }
 
