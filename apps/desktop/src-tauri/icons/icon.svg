@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#2a2d32"/>
+      <stop offset="100%" stop-color="#181a1d"/>
+    </linearGradient>
+    <linearGradient id="folderBack" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#2563eb"/>
+      <stop offset="100%" stop-color="#1d4ed8"/>
+    </linearGradient>
+    <linearGradient id="folderFront" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#3b82f6"/>
+      <stop offset="100%" stop-color="#2563eb"/>
+    </linearGradient>
+  </defs>
+  <!-- Matte graphite squircle base -->
+  <rect x="24" y="24" width="464" height="464" rx="108" fill="url(#bg)" stroke="#3f434a" stroke-width="4"/>
+  <!-- Folder back tab -->
+  <path d="M108 144 C108 128 121 116 137 116 L214 116 C224 116 233 121 239 129 L254 150 L375 150 C391 150 404 163 404 179 L404 358 C404 374 391 387 375 387 L137 387 C121 387 108 374 108 358 Z" fill="url(#folderBack)"/>
+  <!-- Folder front body -->
+  <rect x="108" y="176" width="296" height="211" rx="26" fill="url(#folderFront)"/>
+  <!-- Subtle top edge highlight on folder front -->
+  <rect x="108" y="176" width="296" height="6" rx="3" fill="#60a5fa" opacity="0.45"/>
+  <!-- Crisp geometric fast-forward chevrons -->
+  <path d="M214 242 L254 282 L214 322" fill="none" stroke="#ffffff" stroke-width="22" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M266 242 L306 282 L266 322" fill="none" stroke="#ffffff" stroke-width="22" stroke-linecap="round" stroke-linejoin="round" opacity="0.72"/>
+</svg>

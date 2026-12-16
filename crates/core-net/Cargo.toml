@@ -1,0 +1,32 @@
+[package]
+name = "core-net"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+async-compression = { workspace = true }
+axum = { workspace = true }
+core-fs = { workspace = true }
+hostname = { workspace = true }
+local-ip-address = { workspace = true }
+mdns-sd = { workspace = true }
+qrcode = { workspace = true }
+quinn = { workspace = true }
+rand = { workspace = true }
+rcgen = { workspace = true }
+rustls = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tar = { workspace = true }
+tempfile = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "net", "sync", "time", "rt", "rt-multi-thread", "macros", "fs"] }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+zip = { workspace = true }
+
+[dev-dependencies]
+sha2 = { workspace = true }
+tempfile = { workspace = true }

@@ -1,0 +1,1038 @@
+//! Zero-install Mobile QR Web Drop server (`axum` + `qrcode`).
+//!
+//! Starts an embedded LAN HTTP server protected by a random per-session token and
+//! renders a crisp SVG QR code so any iOS or Android browser can upload/download
+//! files and folders with zero app installation and zero external CDN dependencies.
+
+use std::fs::{self, File as StdFile};
+use std::io;
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+
+use axum::Router;
+use axum::body::Body;
+use axum::extract::{DefaultBodyLimit, Multipart, Path as AxumPath, Query, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{Html, IntoResponse, Json, Response};
+use axum::routing::{get, post, put};
+use core_fs::{ScanOptions, scan_directory};
+use qrcode::QrCode;
+use qrcode::render::svg;
+use rand::Rng;
+use serde::{Deserialize, Serialize};
+use tokio::fs::File as TokioFile;
+use tokio::io::{AsyncWriteExt, BufWriter};
+use tokio::net::TcpListener;
+use tokio::sync::{Notify, broadcast};
+use tokio_util::io::ReaderStream;
+use tracing::{debug, warn};
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipWriter};
+
+use crate::discovery::{detect_local_ips, select_best_ip};
+use crate::{NetError, Result};
+
+/// Metadata for a file or folder exposed for one-tap mobile download.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedEntry {
+    pub id: usize,
+    pub name: String,
+    pub path: PathBuf,
+    pub is_dir: bool,
+    pub size_bytes: u64,
+}
+
+/// Real-time upload/download activity events emitted by [`WebDropHandle::subscribe`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum WebDropEvent {
+    FileUploaded {
+        file_name: String,
+        saved_path: PathBuf,
+        bytes_written: u64,
+    },
+    FileDownloaded {
+        item_name: String,
+        bytes_sent: u64,
+    },
+}
+
+/// Public connection details and QR SVG for an active Web Drop session.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WebDropInfo {
+    pub url: String,
+    pub qr_svg: String,
+    pub port: u16,
+    pub token: String,
+    pub pin: Option<String>,
+    pub shared_items: Vec<SharedEntry>,
+}
+
+struct WebDropState {
+    token: String,
+    pin: Option<String>,
+    device_name: String,
+    save_dir: PathBuf,
+    shared_items: RwLock<Vec<SharedEntry>>,
+    event_tx: broadcast::Sender<WebDropEvent>,
+}
+
+/// Handle to a running embedded Axum QR Web Drop server.
+pub struct WebDropHandle {
+    url: String,
+    qr_svg: String,
+    port: u16,
+    state: Arc<WebDropState>,
+    shutdown_notify: Arc<Notify>,
+}
+
+impl WebDropHandle {
+    /// Returns current session info including URL, QR SVG, and shared items.
+    #[must_use]
+    pub fn info(&self) -> WebDropInfo {
+        let shared_items = self
+            .state
+            .shared_items
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        WebDropInfo {
+            url: self.url.clone(),
+            qr_svg: self.qr_svg.clone(),
+            port: self.port,
+            token: self.state.token.clone(),
+            pin: self.state.pin.clone(),
+            shared_items,
+        }
+    }
+
+    /// Replaces the list of shared files/folders live without changing the QR URL.
+    pub fn update_shared_paths(&self, paths: Vec<PathBuf>) -> Result<WebDropInfo> {
+        let entries = build_shared_entries(&paths);
+        if let Ok(mut guard) = self.state.shared_items.write() {
+            *guard = entries;
+        }
+        Ok(self.info())
+    }
+
+    /// Subscribes to live [`WebDropEvent`] upload/download notifications.
+    #[must_use]
+    pub fn subscribe(&self) -> broadcast::Receiver<WebDropEvent> {
+        self.state.event_tx.subscribe()
+    }
+
+    /// Triggers graceful shutdown of the embedded Axum HTTP server.
+    pub fn shutdown(&self) {
+        self.shutdown_notify.notify_waiters();
+    }
+}
+
+impl Drop for WebDropHandle {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn generate_session_token() -> String {
+    let mut bytes = [0u8; 16];
+    rand::rng().fill(&mut bytes);
+    let mut hex = String::with_capacity(32);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+fn generate_pin_code() -> String {
+    let n: u16 = rand::rng().random_range(1000..=9999);
+    format!("{n:04}")
+}
+
+fn check_pin(state: &WebDropState, headers: &HeaderMap, query_pin: Option<&str>) -> bool {
+    let Some(ref expected) = state.pin else {
+        return true;
+    };
+    if let Some(q) = query_pin
+        && q == expected
+    {
+        return true;
+    }
+    if let Some(h) = headers.get("x-fastfs-pin").and_then(|v| v.to_str().ok())
+        && h == expected
+    {
+        return true;
+    }
+    false
+}
+
+fn generate_qr_svg(url: &str) -> Result<String> {
+    let code = QrCode::new(url.as_bytes()).map_err(|e| NetError::TransferAborted {
+        reason: format!("failed to encode QR code: {e}"),
+    })?;
+    let svg_str = code
+        .render::<svg::Color>()
+        .min_dimensions(220, 220)
+        .dark_color(svg::Color("#09090b"))
+        .light_color(svg::Color("#ffffff"))
+        .build();
+    // Strip optional XML declaration so `qr_svg` starts cleanly with `<svg` for inline HTML/React.
+    if let Some(idx) = svg_str.find("<svg") {
+        Ok(svg_str[idx..].to_string())
+    } else {
+        Ok(svg_str)
+    }
+}
+
+fn build_shared_entries(paths: &[PathBuf]) -> Vec<SharedEntry> {
+    let mut out = Vec::new();
+    for path in paths {
+        let Ok(meta) = fs::metadata(path) else {
+            continue;
+        };
+        let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+            continue;
+        };
+        let is_dir = meta.is_dir();
+        let size_bytes = if is_dir { 0 } else { meta.len() };
+        out.push(SharedEntry {
+            id: out.len(),
+            name,
+            path: path.clone(),
+            is_dir,
+            size_bytes,
+        });
+    }
+    out
+}
+
+/// Strictly sanitizes an uploaded filename against path traversal and control bytes.
+#[must_use]
+pub fn sanitize_upload_filename(raw: &str) -> String {
+    // Take only the final path component across both POSIX `/` and Windows `\`.
+    let last_part = raw
+        .rsplit(['/', '\\'])
+        .find(|s| !s.is_empty() && *s != "." && *s != "..")
+        .unwrap_or("upload.bin");
+
+    let cleaned: String = last_part
+        .chars()
+        .filter(|&c| c != '\0' && !c.is_control() && c != '/' && c != '\\')
+        .collect();
+
+    let trimmed = cleaned.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        "upload.bin".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Resolves a collision-free destination path inside `save_dir` (e.g., `photo (1).jpg`).
+fn deduplicate_save_path(save_dir: &Path, clean_name: &str) -> (PathBuf, String) {
+    let candidate = save_dir.join(clean_name);
+    if !candidate.exists() {
+        return (candidate, clean_name.to_string());
+    }
+
+    let path = Path::new(clean_name);
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| clean_name.to_string());
+    let ext = path
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy()))
+        .unwrap_or_default();
+
+    for idx in 1..10_000usize {
+        let next_name = format!("{stem} ({idx}){ext}");
+        let next_path = save_dir.join(&next_name);
+        if !next_path.exists() {
+            return (next_path, next_name);
+        }
+    }
+
+    (
+        save_dir.join(format!("{stem}_copy{ext}")),
+        format!("{stem}_copy{ext}"),
+    )
+}
+
+fn escape_html(input: &str) -> String {
+    input
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+fn format_bytes_human(bytes: u64) -> String {
+    if bytes == 0 {
+        return "0 B".to_string();
+    }
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut val = bytes as f64;
+    let mut idx = 0usize;
+    while val >= 1024.0 && idx < UNITS.len() - 1 {
+        val /= 1024.0;
+        idx += 1;
+    }
+    if idx == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{val:.1} {}", UNITS[idx])
+    }
+}
+
+fn render_mobile_page(state: &WebDropState) -> String {
+    let device = escape_html(&state.device_name);
+    let token = &state.token;
+    let pin_card = if state.pin.is_some() {
+        r#"<div style="margin-bottom:12px"><label style="display:block;font-size:12px;color:#a1a1aa;margin-bottom:4px">4-Digit Session PIN</label><input id="pinInput" type="text" inputmode="numeric" maxlength="4" placeholder="Enter 4-digit PIN from desktop" style="width:100%;padding:10px;border-radius:10px;background:#09090b;border:1px solid #3f3f46;color:#fff;font-size:16px;letter-spacing:4px;text-align:center" /></div>"#
+    } else {
+        ""
+    };
+    let items = state
+        .shared_items
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+
+    let mut items_html = String::new();
+    if items.is_empty() {
+        items_html.push_str(
+            r#"<div class="empty">No files shared from computer yet. Select files on desktop and click QR Drop.</div>"#,
+        );
+    } else {
+        for item in &items {
+            let escaped_name = escape_html(&item.name);
+            let meta = if item.is_dir {
+                "Folder (.zip)".to_string()
+            } else {
+                format_bytes_human(item.size_bytes)
+            };
+            items_html.push_str(&format!(
+                r#"<a class="item" href="/{token}/download/{id}"><div><div class="iname">{escaped_name}</div><div class="imeta">{meta}</div></div><span class="dl">Download</span></a>"#,
+                id = item.id
+            ));
+        }
+    }
+
+    format!(
+        r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1" />
+<title>FastFS — {device}</title>
+<style>
+  :root {{ color-scheme: dark; }}
+  * {{ box-sizing: border-box; }}
+  body {{ margin:0; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background:#1c1c1e; color:#ececee; padding:16px; }}
+  .wrap {{ max-width:520px; margin:0 auto; display:flex; flex-direction:column; gap:14px; }}
+  .hdr {{ display:flex; align-items:center; justify-content:space-between; background:#252528; border:1px solid #333338; border-radius:10px; padding:12px 14px; }}
+  .brand {{ font-weight:600; font-size:15px; }}
+  .badge {{ font-size:11px; color:#d4d4d8; background:#2e2e33; border:1px solid #3f3f46; padding:3px 8px; border-radius:6px; }}
+  .card {{ background:#252528; border:1px solid #333338; border-radius:10px; padding:14px; }}
+  h2 {{ margin:0 0 10px 0; font-size:12px; font-weight:600; color:#a1a1aa; }}
+  .drop {{ border:1px dashed #4a4a52; border-radius:8px; padding:22px 14px; text-align:center; cursor:pointer; background:#1e1e21; }}
+  .drop.over {{ border-color:#3b82f6; background:#232833; }}
+  .btn {{ display:inline-block; margin-top:10px; background:#2563eb; color:#fff; border:none; border-radius:6px; padding:8px 16px; font-weight:500; font-size:13px; cursor:pointer; }}
+  .pbar {{ height:6px; background:#333338; border-radius:4px; overflow:hidden; margin-top:12px; display:none; }}
+  .pfill {{ height:100%; width:0%; background:#3b82f6; transition:width 80ms linear; }}
+  .status {{ font-size:12px; color:#a1a1aa; margin-top:8px; min-height:18px; }}
+  .item {{ display:flex; align-items:center; justify-content:space-between; gap:12px; padding:10px 12px; border-radius:8px; background:#1e1e21; border:1px solid #333338; text-decoration:none; color:#ececee; margin-bottom:8px; }}
+  .iname {{ font-size:13px; font-weight:500; word-break:break-all; }}
+  .imeta {{ font-size:11px; color:#8e8e93; margin-top:2px; }}
+  .dl {{ font-size:12px; font-weight:500; color:#60a5fa; white-space:nowrap; }}
+  .empty {{ font-size:13px; color:#8e8e93; text-align:center; padding:12px 4px; }}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="hdr">
+    <div><div class="brand">FastFS Web Drop</div><div style="font-size:12px;color:#a1a1aa">{device}</div></div>
+    <span class="badge">LAN Connected</span>
+  </div>
+  <div class="card">
+    <h2>Send to Computer</h2>
+    {pin_card}
+    <div id="drop" class="drop">
+      <div style="font-size:14px;color:#d4d4d8">Tap to choose photos, videos, or files</div>
+      <button class="btn" type="button" id="pickBtn">Select Files</button>
+      <input id="fileInput" type="file" multiple style="display:none" />
+    </div>
+    <div id="pbar" class="pbar"><div id="pfill" class="pfill"></div></div>
+    <div id="status" class="status"></div>
+  </div>
+  <div class="card">
+    <h2>Download from Computer</h2>
+    {items_html}
+  </div>
+</div>
+<script>
+  const input = document.getElementById('fileInput');
+  const drop = document.getElementById('drop');
+  const pbar = document.getElementById('pbar');
+  const pfill = document.getElementById('pfill');
+  const statusEl = document.getElementById('status');
+  document.getElementById('pickBtn').onclick = () => input.click();
+  drop.onclick = (e) => {{ if (e.target.id !== 'pickBtn') input.click(); }};
+  drop.ondragover = (e) => {{ e.preventDefault(); drop.classList.add('over'); }};
+  drop.ondragleave = () => drop.classList.remove('over');
+  drop.ondrop = (e) => {{ e.preventDefault(); drop.classList.remove('over'); uploadFiles(e.dataTransfer.files); }};
+  input.onchange = () => uploadFiles(input.files);
+
+  async function uploadFiles(files) {{
+    if (!files || !files.length) return;
+    pbar.style.display = 'block';
+    const total = files.length;
+    let done = 0;
+    for (const f of files) {{
+      await new Promise((resolve, reject) => {{
+        const xhr = new XMLHttpRequest();
+        const pinInput = document.getElementById('pinInput');
+        const pinParam = pinInput ? '&pin=' + encodeURIComponent(pinInput.value.trim()) : '';
+        const url = '/{token}/upload-raw?name=' + encodeURIComponent(f.name) + pinParam;
+        const t0 = performance.now();
+        xhr.open('PUT', url);
+        if (pinInput && pinInput.value.trim()) xhr.setRequestHeader('X-FastFS-Pin', pinInput.value.trim());
+        pfill.style.width = '0%';
+        statusEl.textContent = 'Uploading (' + (done + 1) + '/' + total + ') ' + f.name + '...';
+        xhr.upload.onprogress = (ev) => {{
+          if (ev.lengthComputable) {{
+            const pct = Math.round((ev.loaded / ev.total) * 100);
+            const secs = Math.max((performance.now() - t0) / 1000, 0.05);
+            const mbps = (ev.loaded / 1000000 / secs).toFixed(1);
+            pfill.style.width = pct + '%';
+            statusEl.textContent = 'Uploading (' + (done + 1) + '/' + total + ') ' + pct + '% — ' + mbps + ' MB/s';
+          }}
+        }};
+        xhr.onload = () => {{
+          if (xhr.status >= 200 && xhr.status < 300) {{
+            done++;
+            pfill.style.width = '100%';
+            resolve();
+          }} else {{
+            statusEl.textContent = 'Upload failed (HTTP ' + xhr.status + ')';
+            reject(new Error('HTTP ' + xhr.status));
+          }}
+        }};
+        xhr.onerror = () => {{
+          statusEl.textContent = 'Network error during upload.';
+          reject(new Error('network error'));
+        }};
+        xhr.send(f);
+      }}).catch(() => {{}});
+    }}
+    if (done === total) {{
+      statusEl.textContent = 'Uploaded ' + total + ' file(s) to {device}!';
+      input.value = '';
+    }}
+  }}
+</script>
+</body>
+</html>"#
+    )
+}
+
+async fn handle_index(
+    AxumPath(token): AxumPath<String>,
+    State(state): State<Arc<WebDropState>>,
+) -> Response {
+    if token != state.token {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    Html(render_mobile_page(&state)).into_response()
+}
+
+#[derive(Serialize)]
+struct UploadedFileSummary {
+    file_name: String,
+    bytes_written: u64,
+}
+
+#[derive(Serialize)]
+struct UploadResponse {
+    uploaded: Vec<UploadedFileSummary>,
+}
+
+#[derive(Deserialize)]
+struct RawUploadQuery {
+    name: Option<String>,
+    pin: Option<String>,
+}
+
+/// High-speed raw binary streaming upload (`PUT /{token}/upload-raw?name=...`).
+///
+/// Bypasses `multipart/form-data` boundary scanning completely and buffers writes
+/// into a 1 MiB `BufWriter<TokioFile>` to eliminate per-chunk `spawn_blocking` stalls.
+async fn handle_upload_raw(
+    AxumPath(token): AxumPath<String>,
+    Query(query): Query<RawUploadQuery>,
+    headers: HeaderMap,
+    State(state): State<Arc<WebDropState>>,
+    body: Body,
+) -> Response {
+    if token != state.token {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if !check_pin(&state, &headers, query.pin.as_deref()) {
+        return (StatusCode::UNAUTHORIZED, "invalid PIN").into_response();
+    }
+    if let Err(e) = fs::create_dir_all(&state.save_dir) {
+        return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
+    }
+
+    let raw_name = query.name.unwrap_or_else(|| "upload.bin".to_string());
+    let clean_name = sanitize_upload_filename(&raw_name);
+    let (dest_path, final_name) = deduplicate_save_path(&state.save_dir, &clean_name);
+
+    let file = match TokioFile::create(&dest_path).await {
+        Ok(f) => f,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    let mut writer = BufWriter::with_capacity(1024 * 1024, file);
+
+    let mut body = body;
+    let mut bytes_written = 0u64;
+    while let Some(chunk_res) = next_body_chunk(&mut body).await {
+        let chunk = match chunk_res {
+            Ok(c) => c,
+            Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        };
+        if chunk.is_empty() {
+            continue;
+        }
+        if let Err(e) = writer.write_all(&chunk).await {
+            return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
+        }
+        bytes_written += chunk.len() as u64;
+    }
+
+    if let Err(e) = writer.flush().await {
+        return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
+    }
+
+    let _ = state.event_tx.send(WebDropEvent::FileUploaded {
+        file_name: final_name.clone(),
+        saved_path: dest_path,
+        bytes_written,
+    });
+
+    Json(UploadResponse {
+        uploaded: vec![UploadedFileSummary {
+            file_name: final_name,
+            bytes_written,
+        }],
+    })
+    .into_response()
+}
+
+async fn next_body_chunk(
+    body: &mut Body,
+) -> Option<std::result::Result<axum::body::Bytes, axum::Error>> {
+    std::future::poll_fn(|cx| {
+        let pinned = std::pin::Pin::new(&mut *body);
+        axum::body::HttpBody::poll_frame(pinned, cx)
+            .map(|opt| opt.map(|res| res.map(|frame| frame.into_data().unwrap_or_default())))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct PinQuery {
+    pin: Option<String>,
+}
+
+async fn handle_upload(
+    AxumPath(token): AxumPath<String>,
+    Query(query): Query<PinQuery>,
+    headers: HeaderMap,
+    State(state): State<Arc<WebDropState>>,
+    mut multipart: Multipart,
+) -> Response {
+    if token != state.token {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if !check_pin(&state, &headers, query.pin.as_deref()) {
+        return (StatusCode::UNAUTHORIZED, "invalid PIN").into_response();
+    }
+    if let Err(e) = fs::create_dir_all(&state.save_dir) {
+        return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
+    }
+
+    let mut uploaded = Vec::new();
+
+    while let Ok(Some(mut field)) = multipart.next_field().await {
+        let raw_name = field.file_name().unwrap_or("upload.bin").to_string();
+        let clean_name = sanitize_upload_filename(&raw_name);
+        let (dest_path, final_name) = deduplicate_save_path(&state.save_dir, &clean_name);
+
+        let file = match TokioFile::create(&dest_path).await {
+            Ok(f) => f,
+            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        };
+        let mut writer = BufWriter::with_capacity(1024 * 1024, file);
+
+        let mut bytes_written = 0u64;
+        while let Ok(Some(chunk)) = field.chunk().await {
+            if let Err(e) = writer.write_all(&chunk).await {
+                return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
+            }
+            bytes_written += chunk.len() as u64;
+        }
+        if let Err(e) = writer.flush().await {
+            return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
+        }
+
+        let _ = state.event_tx.send(WebDropEvent::FileUploaded {
+            file_name: final_name.clone(),
+            saved_path: dest_path,
+            bytes_written,
+        });
+        uploaded.push(UploadedFileSummary {
+            file_name: final_name,
+            bytes_written,
+        });
+    }
+
+    Json(UploadResponse { uploaded }).into_response()
+}
+
+async fn handle_download(
+    AxumPath((token, idx)): AxumPath<(String, usize)>,
+    Query(query): Query<PinQuery>,
+    headers: HeaderMap,
+    State(state): State<Arc<WebDropState>>,
+) -> Response {
+    if token != state.token {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if !check_pin(&state, &headers, query.pin.as_deref()) {
+        return (StatusCode::UNAUTHORIZED, "invalid PIN").into_response();
+    }
+
+    let entry = {
+        let Ok(guard) = state.shared_items.read() else {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        };
+        guard.get(idx).cloned()
+    };
+
+    let Some(entry) = entry else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+
+    if !entry.is_dir {
+        let file = match TokioFile::open(&entry.path).await {
+            Ok(f) => f,
+            Err(_) => return StatusCode::NOT_FOUND.into_response(),
+        };
+        let size = file
+            .metadata()
+            .await
+            .map(|m| m.len())
+            .unwrap_or(entry.size_bytes);
+        let stream = ReaderStream::new(file);
+
+        let _ = state.event_tx.send(WebDropEvent::FileDownloaded {
+            item_name: entry.name.clone(),
+            bytes_sent: size,
+        });
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/octet-stream"),
+        );
+        if let Ok(len_val) = HeaderValue::from_str(&size.to_string()) {
+            headers.insert(header::CONTENT_LENGTH, len_val);
+        }
+        let disp = format!("attachment; filename=\"{}\"", entry.name.replace('"', "_"));
+        if let Ok(disp_val) = HeaderValue::from_str(&disp) {
+            headers.insert(header::CONTENT_DISPOSITION, disp_val);
+        }
+        return (headers, Body::from_stream(stream)).into_response();
+    }
+
+    // Directory download: pack into an unlinked temp file as a store-only `.zip`
+    // (native 1-tap extract on iOS Files & Android, zero RAM buffering, exact Content-Length).
+    let dir_path = entry.path.clone();
+    let dir_name = entry.name.clone();
+    let event_tx = state.event_tx.clone();
+
+    let zip_res = tokio::task::spawn_blocking(move || -> io::Result<(StdFile, u64)> {
+        use std::io::Seek as _;
+
+        let tmp_file = tempfile::tempfile()?;
+        let mut zip_writer = ZipWriter::new(tmp_file);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+
+        if let Ok(scan) = scan_directory(&dir_path, &ScanOptions::default()) {
+            for item in scan.entries {
+                if item.is_symlink {
+                    continue;
+                }
+                let Ok(rel) = item.path.strip_prefix(&dir_path) else {
+                    continue;
+                };
+                let archive_rel = PathBuf::from(&dir_name)
+                    .join(rel)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+
+                if item.is_dir {
+                    let _ = zip_writer.add_directory(format!("{archive_rel}/"), opts);
+                } else if let Ok(mut f) = StdFile::open(&item.path)
+                    && zip_writer.start_file(&archive_rel, opts).is_ok()
+                {
+                    let _ = io::copy(&mut f, &mut zip_writer);
+                }
+            }
+        }
+        let mut out_file = zip_writer.finish().map_err(io::Error::other)?;
+        let total_size = out_file.stream_position()?;
+        out_file.seek(io::SeekFrom::Start(0))?;
+        let _ = event_tx.send(WebDropEvent::FileDownloaded {
+            item_name: format!("{dir_name}.zip"),
+            bytes_sent: total_size,
+        });
+        Ok((out_file, total_size))
+    })
+    .await;
+
+    let (std_file, total_size) = match zip_res {
+        Ok(Ok(res)) => res,
+        _ => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
+
+    let async_file = TokioFile::from_std(std_file);
+    let stream = ReaderStream::new(async_file);
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/zip"),
+    );
+    if let Ok(len_val) = HeaderValue::from_str(&total_size.to_string()) {
+        headers.insert(header::CONTENT_LENGTH, len_val);
+    }
+    let disp = format!(
+        "attachment; filename=\"{}.zip\"",
+        entry.name.replace('"', "_")
+    );
+    if let Ok(disp_val) = HeaderValue::from_str(&disp) {
+        headers.insert(header::CONTENT_DISPOSITION, disp_val);
+    }
+    (headers, Body::from_stream(stream)).into_response()
+}
+
+/// Starts an embedded Axum HTTP + QR Web Drop server (no PIN).
+pub async fn start_web_drop(
+    bind_ip: IpAddr,
+    port: u16,
+    device_name: String,
+    save_dir: PathBuf,
+    initial_shared_paths: Vec<PathBuf>,
+) -> Result<WebDropHandle> {
+    start_web_drop_with_pin(
+        bind_ip,
+        port,
+        device_name,
+        save_dir,
+        initial_shared_paths,
+        false,
+    )
+    .await
+}
+
+/// Starts an embedded Axum HTTP + QR Web Drop server with optional 4-digit PIN protection.
+///
+/// If `bind_ip` is unspecified (`0.0.0.0` / `::`), the advertised QR URL automatically
+/// resolves the host's best private LAN IPv4 address via [`detect_local_ips`].
+pub async fn start_web_drop_with_pin(
+    bind_ip: IpAddr,
+    port: u16,
+    device_name: String,
+    save_dir: PathBuf,
+    initial_shared_paths: Vec<PathBuf>,
+    require_pin: bool,
+) -> Result<WebDropHandle> {
+    fs::create_dir_all(&save_dir)?;
+
+    let bind_addr = SocketAddr::new(bind_ip, port);
+    let listener = TcpListener::bind(bind_addr).await?;
+    let actual_port = listener.local_addr()?.port();
+
+    let display_ip = if bind_ip.is_unspecified() {
+        select_best_ip(&detect_local_ips())
+            .map(|ip| ip.to_string())
+            .unwrap_or_else(|| "127.0.0.1".to_string())
+    } else {
+        bind_ip.to_string()
+    };
+
+    let token = generate_session_token();
+    let pin = if require_pin {
+        Some(generate_pin_code())
+    } else {
+        None
+    };
+    let url = format!("http://{display_ip}:{actual_port}/{token}");
+    let qr_svg = generate_qr_svg(&url)?;
+
+    let (event_tx, _) = broadcast::channel::<WebDropEvent>(64);
+    let state = Arc::new(WebDropState {
+        token,
+        pin,
+        device_name,
+        save_dir,
+        shared_items: RwLock::new(build_shared_entries(&initial_shared_paths)),
+        event_tx,
+    });
+
+    let router = Router::new()
+        .route("/{token}", get(handle_index))
+        .route("/{token}/upload", post(handle_upload))
+        .route("/{token}/upload-raw", put(handle_upload_raw))
+        .route("/{token}/download/{idx}", get(handle_download))
+        .layer(DefaultBodyLimit::disable())
+        .with_state(Arc::clone(&state));
+
+    let shutdown_notify = Arc::new(Notify::new());
+    let notify_bg = Arc::clone(&shutdown_notify);
+
+    tokio::spawn(async move {
+        let server = axum::serve(listener, router).with_graceful_shutdown(async move {
+            notify_bg.notified().await;
+        });
+        if let Err(e) = server.await {
+            warn!("web_drop server exited with error: {e}");
+        }
+    });
+
+    debug!(url = %url, port = actual_port, "QR Web Drop server started");
+    Ok(WebDropHandle {
+        url,
+        qr_svg,
+        port: actual_port,
+        state,
+        shutdown_notify,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::Ipv4Addr;
+
+    use tempfile::TempDir;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    use super::*;
+
+    async fn raw_http_request(port: u16, req_bytes: &[u8]) -> (u16, Vec<u8>) {
+        let mut stream = TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("connect to web_drop");
+        stream.write_all(req_bytes).await.expect("write request");
+        stream.flush().await.expect("flush request");
+
+        let mut resp = Vec::new();
+        stream.read_to_end(&mut resp).await.expect("read response");
+
+        let header_end = resp
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("HTTP header separator");
+        let header_str = String::from_utf8_lossy(&resp[..header_end]);
+        let status_code = header_str
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u16>().ok())
+            .expect("parse HTTP status");
+
+        // Handle chunked transfer encoding if present.
+        let body_raw = &resp[header_end + 4..];
+        let body = if header_str
+            .to_lowercase()
+            .contains("transfer-encoding: chunked")
+        {
+            decode_chunked(body_raw)
+        } else {
+            body_raw.to_vec()
+        };
+        (status_code, body)
+    }
+
+    fn decode_chunked(mut data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        while let Some(pos) = data.windows(2).position(|w| w == b"\r\n") {
+            let size_str = String::from_utf8_lossy(&data[..pos]);
+            let size = usize::from_str_radix(size_str.trim(), 16).unwrap_or(0);
+            data = &data[pos + 2..];
+            if size == 0 || data.len() < size {
+                break;
+            }
+            out.extend_from_slice(&data[..size]);
+            data = &data[size..];
+            if data.starts_with(b"\r\n") {
+                data = &data[2..];
+            }
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn web_drop_index_token_auth_and_qr_svg_work() {
+        let save_tmp = TempDir::new().expect("save dir");
+        let handle = start_web_drop(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            0,
+            "Huzaifa-Linux".to_string(),
+            save_tmp.path().to_path_buf(),
+            vec![],
+        )
+        .await
+        .expect("start web_drop");
+
+        let info = handle.info();
+        assert!(
+            info.qr_svg.starts_with("<svg"),
+            "qr_svg must start with <svg"
+        );
+        assert!(info.url.contains(&info.token));
+
+        // Valid token -> 200 OK with device name
+        let req_ok = format!(
+            "GET /{} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+            info.token
+        );
+        let (status_ok, body_ok) = raw_http_request(info.port, req_ok.as_bytes()).await;
+        assert_eq!(status_ok, 200);
+        let html = String::from_utf8_lossy(&body_ok);
+        assert!(html.contains("Huzaifa-Linux"));
+
+        // Invalid token -> 404 Not Found
+        let req_bad =
+            "GET /wrong-token-123 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+        let (status_bad, _) = raw_http_request(info.port, req_bad.as_bytes()).await;
+        assert_eq!(status_bad, 404);
+
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn web_drop_upload_streams_deduplicates_and_sanitizes_traversal() {
+        let save_tmp = TempDir::new().expect("save dir");
+        let handle = start_web_drop(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            0,
+            "UploadHost".to_string(),
+            save_tmp.path().to_path_buf(),
+            vec![],
+        )
+        .await
+        .expect("start web_drop");
+        let info = handle.info();
+
+        let make_multipart = |filename: &str, content: &str| {
+            let boundary = "----FastFSBoundary77";
+            let body = format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\nContent-Type: application/octet-stream\r\n\r\n{content}\r\n--{boundary}--\r\n"
+            );
+            format!(
+                "POST /{}/upload HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: multipart/form-data; boundary={boundary}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                info.token,
+                body.len()
+            )
+        };
+
+        // 1. Upload `report.txt` twice -> deduplicates to `report (1).txt`
+        let (s1, _) =
+            raw_http_request(info.port, make_multipart("report.txt", "first").as_bytes()).await;
+        assert_eq!(s1, 200);
+        let (s2, _) =
+            raw_http_request(info.port, make_multipart("report.txt", "second").as_bytes()).await;
+        assert_eq!(s2, 200);
+
+        assert_eq!(
+            fs::read_to_string(save_tmp.path().join("report.txt")).unwrap(),
+            "first"
+        );
+        assert_eq!(
+            fs::read_to_string(save_tmp.path().join("report (1).txt")).unwrap(),
+            "second"
+        );
+
+        // 2. Malicious traversal filename `../../evil.txt` -> sanitized strictly into `save_dir/evil.txt`
+        let (s3, _) = raw_http_request(
+            info.port,
+            make_multipart("../../evil.txt", "safe-now").as_bytes(),
+        )
+        .await;
+        assert_eq!(s3, 200);
+        assert_eq!(
+            fs::read_to_string(save_tmp.path().join("evil.txt")).unwrap(),
+            "safe-now"
+        );
+        assert!(!save_tmp.path().parent().unwrap().join("evil.txt").exists());
+
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn web_drop_downloads_single_file_and_directory_tar_stream() {
+        let share_tmp = TempDir::new().expect("share dir");
+        let save_tmp = TempDir::new().expect("save dir");
+
+        let single_file = share_tmp.path().join("notes.txt");
+        fs::write(&single_file, b"hello-mobile-browser-12345").expect("write notes");
+
+        let folder = share_tmp.path().join("photos");
+        fs::create_dir_all(folder.join("trip")).expect("create folder");
+        fs::write(folder.join("trip/pic1.txt"), b"img-data-1").expect("write pic1");
+
+        let handle = start_web_drop(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            0,
+            "DownloadHost".to_string(),
+            save_tmp.path().to_path_buf(),
+            vec![single_file, folder],
+        )
+        .await
+        .expect("start web_drop");
+        let info = handle.info();
+        assert_eq!(info.shared_items.len(), 2);
+
+        // Download index 0 (single file)
+        let req0 = format!(
+            "GET /{}/download/0 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+            info.token
+        );
+        let (s0, body0) = raw_http_request(info.port, req0.as_bytes()).await;
+        assert_eq!(s0, 200);
+        assert_eq!(body0, b"hello-mobile-browser-12345");
+
+        // Download index 1 (directory streamed as `.zip`)
+        let req1 = format!(
+            "GET /{}/download/1 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+            info.token
+        );
+        let (s1, body1) = raw_http_request(info.port, req1.as_bytes()).await;
+        assert_eq!(s1, 200);
+
+        let mut archive = zip::ZipArchive::new(io::Cursor::new(body1)).expect("valid zip archive");
+        let mut entry = archive
+            .by_name("photos/trip/pic1.txt")
+            .expect("photos/trip/pic1.txt inside streamed zip");
+        let mut content = Vec::new();
+        io::Read::read_to_end(&mut entry, &mut content).expect("read zip entry");
+        assert_eq!(content, b"img-data-1");
+
+        handle.shutdown();
+    }
+}
