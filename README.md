@@ -12,6 +12,18 @@
   </p>
 </div>
 
+<p align="center">
+  <img src="docs/screenshot-main.png" alt="FastFS Desktop File Explorer" width="100%" />
+</p>
+
+<details>
+  <summary><strong>More Screenshots (Disk Usage Analyzer)</strong></summary>
+  <br />
+  <p align="center">
+    <img src="docs/screenshot-disk-usage.png" alt="FastFS Disk Usage Analyzer" width="100%" />
+  </p>
+</details>
+
 ---
 
 ## Why FastFS?
