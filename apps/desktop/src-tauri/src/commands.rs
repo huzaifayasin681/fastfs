@@ -1741,8 +1741,29 @@ pub async fn ring_pixel_device(serial: String) -> Result<(), String> {
 }
 
 /// Generates a one-time HMAC-SHA256 QR pairing bundle for Pixel 9 Continuity Hub.
+/// Prefers the running background `fastfsd.service` on fixed port 45896 so UFW rules & 24/7 daemon stay consistent.
 #[tauri::command]
 pub fn create_pixel_pairing_qr(state: State<'_, Arc<AppState>>) -> Result<PairingBundle, String> {
+    if let Ok(mut stream) = std::net::TcpStream::connect_timeout(
+        &std::net::SocketAddr::from(([127, 0, 0, 1], core_net::DEFAULT_ECOSYSTEM_PORT)),
+        Duration::from_millis(250),
+    ) {
+        use std::io::{Read as _, Write as _};
+        let req = format!(
+            "POST /api/pair/create HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            core_net::DEFAULT_ECOSYSTEM_PORT
+        );
+        if stream.write_all(req.as_bytes()).is_ok() {
+            let mut resp = String::new();
+            if stream.read_to_string(&mut resp).is_ok()
+                && let Some((_, body)) = resp.split_once("\r\n\r\n")
+                && let Ok(bundle) = serde_json::from_str::<PairingBundle>(body.trim())
+            {
+                return Ok(bundle);
+            }
+        }
+    }
+
     let quic_port = state
         .local_network
         .read()

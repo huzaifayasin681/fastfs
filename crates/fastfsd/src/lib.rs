@@ -8,6 +8,7 @@
 //!   Wireless ADB, APK install, and wireless `/sdcard` browsing.
 
 pub mod adb;
+pub mod bluetooth;
 pub mod ubuntu;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -199,10 +200,15 @@ async fn handle_pair_page(
   }}
   async function postEvent(obj) {{
     const body = JSON.stringify(obj);
-    const sig = await hmacHex(SECRET, body);
+    const headers = {{ 'Content-Type': 'application/json', 'X-FastFS-Device': DEV_ID }};
+    if (window.crypto && window.crypto.subtle) {{
+      headers['X-FastFS-Sig'] = await hmacHex(SECRET, body);
+    }} else {{
+      headers['X-FastFS-Secret'] = SECRET;
+    }}
     const res = await fetch('/api/event', {{
       method: 'POST',
-      headers: {{ 'Content-Type': 'application/json', 'X-FastFS-Device': DEV_ID, 'X-FastFS-Sig': sig }},
+      headers,
       body
     }});
     return res.ok;
@@ -255,13 +261,17 @@ async fn handle_event(
     let Some(dev_id) = headers.get("x-fastfs-device").and_then(|v| v.to_str().ok()) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    let Some(sig) = headers.get("x-fastfs-sig").and_then(|v| v.to_str().ok()) else {
-        return StatusCode::UNAUTHORIZED.into_response();
-    };
     let Some(secret) = find_paired_secret(&state, dev_id) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    if !verify_payload_hmac(&secret, &body, sig) {
+    let authed = if let Some(sig) = headers.get("x-fastfs-sig").and_then(|v| v.to_str().ok()) {
+        verify_payload_hmac(&secret, &body, sig)
+    } else if let Some(raw_secret) = headers.get("x-fastfs-secret").and_then(|v| v.to_str().ok()) {
+        raw_secret == secret
+    } else {
+        false
+    };
+    if !authed {
         return StatusCode::UNAUTHORIZED.into_response();
     }
 
@@ -351,6 +361,37 @@ async fn handle_get_clipboard(State(state): State<Arc<HubState>>, headers: Heade
     Json(serde_json::json!({ "text": text })).into_response()
 }
 
+async fn handle_create_pairing(State(state): State<Arc<HubState>>, headers: HeaderMap) -> Response {
+    let host_hdr = headers
+        .get("host")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    if !(host_hdr.starts_with("127.0.0.1") || host_hdr.starts_with("localhost")) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let Ok(bundle) = create_pairing_bundle(
+        state.host_name.clone(),
+        state.host_ip.clone(),
+        state.ecosystem_port,
+        45890,
+    ) else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let dev = PairedDevice {
+        device_id: bundle.device_id.clone(),
+        device_name: "Pixel 9".to_string(),
+        os_type: "android".to_string(),
+        shared_secret_hex: bundle.shared_secret_hex.clone(),
+        paired_unix_secs: now_unix_secs(),
+    };
+    if let Ok(mut guard) = state.paired_devices.write() {
+        guard.retain(|d| d.device_id != dev.device_id);
+        guard.push(dev);
+        let _ = save_paired_devices(&state.trust_store_path, &guard);
+    }
+    Json(bundle).into_response()
+}
+
 /// Starts the Ecosystem Continuity Hub server on `port` (use `DEFAULT_ECOSYSTEM_PORT` or `0`).
 pub async fn start_ecosystem_hub(
     port: u16,
@@ -379,6 +420,7 @@ pub async fn start_ecosystem_hub(
     let router = Router::new()
         .route("/health", get(handle_health))
         .route("/pair", get(handle_pair_page))
+        .route("/api/pair/create", post(handle_create_pairing))
         .route("/api/event", post(handle_event))
         .route("/api/clipboard", get(handle_get_clipboard))
         .with_state(Arc::clone(&state));

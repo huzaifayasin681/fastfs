@@ -1,8 +1,6 @@
 import 'dart:convert';
-import 'package:crypto/crypto.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:http/http.dart' as http;
 
 void main() {
   runApp(const FastFsCompanionApp());
@@ -14,7 +12,7 @@ class FastFsCompanionApp extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'FastFS Companion',
+      title: 'FastFS',
       debugShowCheckedModeBanner: false,
       theme: ThemeData(
         brightness: Brightness.dark,
@@ -38,100 +36,151 @@ class ContinuityHomePage extends StatefulWidget {
 }
 
 class _ContinuityHomePageState extends State<ContinuityHomePage> {
-  final _pairUrlCtrl = TextEditingController();
+  static const _bt = MethodChannel('com.burujan.fastfs/bluetooth');
+
   final _clipCtrl = TextEditingController();
   final _urlCtrl = TextEditingController();
 
-  String _hostBase = '';
-  String _deviceId = '';
-  String _secretHex = '';
-  String _status = 'Paste your FastFS Pairing URL from Ubuntu to connect.';
+  List<Map<String, String>> _pairedDevices = [];
+  String? _connectedName;
+  String? _pendingFileName;
+  String _status = 'Pair Ubuntu in Bluetooth settings, then tap Refresh & Connect (No Wi-Fi or Cable needed).';
   bool _busy = false;
 
-  bool get _isPaired =>
-      _hostBase.isNotEmpty && _deviceId.isNotEmpty && _secretHex.isNotEmpty;
-
-  String _hmacSha256Hex(String secret, String body) {
-    final key = utf8.encode(secret);
-    final bytes = utf8.encode(body);
-    return Hmac(sha256, key).convert(bytes).toString();
+  @override
+  void initState() {
+    super.initState();
+    _loadBluetoothDevices();
+    _checkPendingShare();
   }
 
-  void _applyPairingUrl() {
-    final raw = _pairUrlCtrl.text.trim();
-    final uri = Uri.tryParse(raw);
-    if (uri == null || !uri.hasAuthority) {
-      setState(() => _status = 'Invalid pairing URL.');
-      return;
+  Future<void> _loadBluetoothDevices() async {
+    try {
+      final raw = await _bt.invokeMethod<List<dynamic>>('listPairedDevices');
+      if (raw == null) return;
+      final list = raw
+          .map((e) => Map<String, String>.from(e as Map))
+          .toList();
+      setState(() {
+        _pairedDevices = list;
+        if (list.isEmpty) {
+          _status = 'No paired Bluetooth PCs found. Pair your Ubuntu laptop in Android Bluetooth settings first.';
+        }
+      });
+    } on PlatformException catch (e) {
+      setState(() => _status = e.message ?? 'Bluetooth permission needed');
+    } on MissingPluginException {
+      // Running in widget test environment
     }
-    final id = uri.queryParameters['id'] ?? '';
-    final secret = uri.queryParameters['secret'] ?? '';
-    if (id.isEmpty || secret.isEmpty) {
-      setState(() => _status = 'Pairing URL missing id or secret.');
-      return;
+  }
+
+  Future<void> _checkPendingShare() async {
+    try {
+      final raw = await _bt.invokeMethod<Map<dynamic, dynamic>>('getPendingShare');
+      if (raw == null) return;
+      final txt = raw['text'] as String?;
+      final hasFile = raw['hasFile'] == true;
+      final fileName = raw['fileName'] as String?;
+      setState(() {
+        if (txt != null && txt.isNotEmpty) {
+          if (txt.startsWith('http://') || txt.startsWith('https://')) {
+            _urlCtrl.text = txt;
+          } else {
+            _clipCtrl.text = txt;
+          }
+        }
+        if (hasFile && fileName != null) {
+          _pendingFileName = fileName;
+        }
+      });
+    } on MissingPluginException {
+      // Widget test
     }
+  }
+
+  Future<void> _connectDevice(String name, String address) async {
     setState(() {
-      _hostBase = '${uri.scheme}://${uri.authority}';
-      _deviceId = id;
-      _secretHex = secret;
-      _status = 'Paired with $_hostBase (HMAC-SHA256 authenticated).';
+      _busy = true;
+      _status = 'Connecting to $name over Bluetooth...';
     });
+    try {
+      await _bt.invokeMethod('connect', {'address': address});
+      setState(() {
+        _connectedName = name;
+        _status = 'Connected to $name via Bluetooth (Zero Wi-Fi, Zero Cable)!';
+      });
+    } on PlatformException catch (e) {
+      setState(() => _status = 'Bluetooth connect failed: ${e.message}');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
   }
 
-  Future<void> _sendEvent(Map<String, dynamic> payload, String okMsg) async {
-    if (!_isPaired) {
-      setState(() => _status = 'Pair with Ubuntu first.');
+  Future<void> _sendBtEvent(Map<String, dynamic> eventPayload, String okMsg) async {
+    if (_connectedName == null) {
+      setState(() => _status = 'Connect to your Ubuntu PC via Bluetooth first.');
       return;
     }
     setState(() => _busy = true);
     try {
-      final body = jsonEncode(payload);
-      final sig = _hmacSha256Hex(_secretHex, body);
-      final res = await http.post(
-        Uri.parse('$_hostBase/api/event'),
-        headers: {
-          'Content-Type': 'application/json',
-          'X-FastFS-Device': _deviceId,
-          'X-FastFS-Sig': sig,
-        },
-        body: body,
-      );
+      final line = jsonEncode({'bt_op': 'event', 'payload': eventPayload});
+      final reply = await _bt.invokeMethod<String>('sendJson', {'json': line});
+      final decoded = reply != null ? jsonDecode(reply) as Map<String, dynamic> : {};
       setState(() {
-        _status = res.statusCode == 200
-            ? okMsg
-            : 'Ubuntu returned HTTP ${res.statusCode}';
+        _status = decoded['ok'] == true ? okMsg : 'Ubuntu error: ${decoded['message']}';
       });
-    } catch (e) {
-      setState(() => _status = 'Connection error: $e');
+    } on PlatformException catch (e) {
+      setState(() => _status = 'Bluetooth send failed: ${e.message}');
     } finally {
       if (mounted) setState(() => _busy = false);
     }
   }
 
   Future<void> _pullUbuntuClipboard() async {
-    if (!_isPaired) return;
+    if (_connectedName == null) {
+      setState(() => _status = 'Connect to your Ubuntu PC via Bluetooth first.');
+      return;
+    }
     setState(() => _busy = true);
     try {
-      final res = await http.get(
-        Uri.parse('$_hostBase/api/clipboard'),
-        headers: {
-          'X-FastFS-Device': _deviceId,
-          'X-FastFS-Secret': _secretHex,
-        },
-      );
-      if (res.statusCode == 200) {
-        final data = jsonDecode(res.body) as Map<String, dynamic>;
-        final txt = data['text'] as String?;
-        if (txt != null && txt.isNotEmpty) {
-          _clipCtrl.text = txt;
-          await Clipboard.setData(ClipboardData(text: txt));
-          setState(() => _status = 'Pulled Ubuntu clipboard to Pixel 9!');
-        } else {
-          setState(() => _status = 'Ubuntu clipboard is empty.');
-        }
+      final line = jsonEncode({'bt_op': 'pull_clipboard'});
+      final reply = await _bt.invokeMethod<String>('sendJson', {'json': line});
+      final decoded = reply != null ? jsonDecode(reply) as Map<String, dynamic> : {};
+      final txt = decoded['text'] as String?;
+      if (txt != null && txt.isNotEmpty) {
+        _clipCtrl.text = txt;
+        await Clipboard.setData(ClipboardData(text: txt));
+        setState(() => _status = 'Pulled Ubuntu clipboard over Bluetooth!');
+      } else {
+        setState(() => _status = 'Ubuntu clipboard is empty.');
       }
-    } catch (e) {
-      setState(() => _status = 'Clipboard pull failed: $e');
+    } on PlatformException catch (e) {
+      setState(() => _status = 'Pull failed: ${e.message}');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _sendSharedFile() async {
+    if (_connectedName == null) {
+      setState(() => _status = 'Connect via Bluetooth first to send $_pendingFileName.');
+      return;
+    }
+    setState(() {
+      _busy = true;
+      _status = 'Sending $_pendingFileName over Bluetooth...';
+    });
+    try {
+      final reply = await _bt.invokeMethod<String>('sendPendingSharedFile');
+      final decoded = reply != null ? jsonDecode(reply) as Map<String, dynamic> : {};
+      setState(() {
+        _pendingFileName = null;
+        _status = decoded['ok'] == true
+            ? 'Sent to Ubuntu Downloads/FastFS!'
+            : 'Failed: ${decoded['message']}';
+      });
+    } on PlatformException catch (e) {
+      setState(() => _status = 'File send failed: ${e.message}');
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -166,7 +215,6 @@ class _ContinuityHomePageState extends State<ContinuityHomePage> {
 
   @override
   void dispose() {
-    _pairUrlCtrl.dispose();
     _clipCtrl.dispose();
     _urlCtrl.dispose();
     super.dispose();
@@ -178,6 +226,13 @@ class _ContinuityHomePageState extends State<ContinuityHomePage> {
       appBar: AppBar(
         title: const Text('FastFS Pixel 9 Companion'),
         backgroundColor: const Color(0xFF18181A),
+        actions: [
+          IconButton(
+            onPressed: _loadBluetoothDevices,
+            icon: const Icon(Icons.refresh),
+            tooltip: 'Refresh Paired Bluetooth PCs',
+          ),
+        ],
       ),
       body: ListView(
         padding: const EdgeInsets.all(16),
@@ -187,36 +242,69 @@ class _ContinuityHomePageState extends State<ContinuityHomePage> {
             decoration: BoxDecoration(
               color: const Color(0xFF222226),
               borderRadius: BorderRadius.circular(8),
-              border: Border.all(color: const Color(0xFF333338)),
+              border: Border.all(
+                color: _connectedName != null
+                    ? const Color(0xFF22C55E)
+                    : const Color(0xFF333338),
+              ),
             ),
             child: Text(
               _status,
-              style: const TextStyle(fontSize: 12, color: Color(0xFF93C5FD)),
+              style: TextStyle(
+                fontSize: 12,
+                color: _connectedName != null
+                    ? const Color(0xFF86EFAC)
+                    : const Color(0xFF93C5FD),
+              ),
             ),
           ),
+          if (_pendingFileName != null) ...[
+            const SizedBox(height: 12),
+            _card(
+              title: 'Shared File Ready to Send',
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      _pendingFileName!,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontSize: 13),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  FilledButton(
+                    onPressed: _busy ? null : _sendSharedFile,
+                    child: const Text('Send to Ubuntu'),
+                  ),
+                ],
+              ),
+            ),
+          ],
           const SizedBox(height: 14),
           _card(
-            title: 'Ubuntu Pairing (HMAC-SHA256)',
-            child: Column(
-              children: [
-                TextField(
-                  controller: _pairUrlCtrl,
-                  decoration: const InputDecoration(
-                    hintText: 'http://192.168.x.x:45896/pair?id=...&secret=...',
-                    isDense: true,
-                    border: OutlineInputBorder(),
+            title: 'Bluetooth Direct (No Wi-Fi / No Cable)',
+            child: _pairedDevices.isEmpty
+                ? const Text(
+                    'Pair your Ubuntu laptop in Android Bluetooth settings, then tap Refresh (top right).',
+                    style: TextStyle(fontSize: 12, color: Color(0xFFA1A1AA)),
+                  )
+                : Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: _pairedDevices.map((dev) {
+                      final name = dev['name'] ?? 'Unknown';
+                      final addr = dev['address'] ?? '';
+                      final isConn = _connectedName == name;
+                      return FilledButton.tonalIcon(
+                        onPressed: _busy ? null : () => _connectDevice(name, addr),
+                        icon: Icon(
+                          isConn ? Icons.bluetooth_connected : Icons.bluetooth,
+                          size: 16,
+                        ),
+                        label: Text(name),
+                      );
+                    }).toList(),
                   ),
-                ),
-                const SizedBox(height: 8),
-                SizedBox(
-                  width: double.infinity,
-                  child: FilledButton(
-                    onPressed: _applyPairingUrl,
-                    child: const Text('Connect to Ubuntu fastfsd'),
-                  ),
-                ),
-              ],
-            ),
           ),
           const SizedBox(height: 14),
           _card(
@@ -227,7 +315,7 @@ class _ContinuityHomePageState extends State<ContinuityHomePage> {
                   controller: _clipCtrl,
                   maxLines: 2,
                   decoration: const InputDecoration(
-                    hintText: 'Text, code snippet, or 2FA OTP...',
+                    hintText: 'Text, snippet, or 2FA OTP...',
                     isDense: true,
                     border: OutlineInputBorder(),
                   ),
@@ -239,14 +327,14 @@ class _ContinuityHomePageState extends State<ContinuityHomePage> {
                       child: FilledButton(
                         onPressed: _busy
                             ? null
-                            : () => _sendEvent(
+                            : () => _sendBtEvent(
                                 {
                                   'type': 'clipboard_sync',
                                   'text': _clipCtrl.text.trim(),
                                   'source_device': 'Pixel 9',
                                   'is_otp': false,
                                 },
-                                'Copied to Ubuntu clipboard!',
+                                'Copied to Ubuntu clipboard over Bluetooth!',
                               ),
                         child: const Text('Send to Ubuntu'),
                       ),
@@ -282,9 +370,9 @@ class _ContinuityHomePageState extends State<ContinuityHomePage> {
                 FilledButton(
                   onPressed: _busy
                       ? null
-                      : () => _sendEvent(
+                      : () => _sendBtEvent(
                           {'type': 'open_url', 'url': _urlCtrl.text.trim()},
-                          'Opened URL on Ubuntu browser!',
+                          'Opened URL on Ubuntu!',
                         ),
                   child: const Text('Open'),
                 ),
@@ -311,9 +399,9 @@ class _ContinuityHomePageState extends State<ContinuityHomePage> {
                   OutlinedButton(
                     onPressed: _busy
                         ? null
-                        : () => _sendEvent(
+                        : () => _sendBtEvent(
                             {'type': item.$2, 'action': item.$3},
-                            'Sent ${item.$1} to Ubuntu',
+                            'Sent ${item.$1} over Bluetooth!',
                           ),
                     child: Text(item.$1),
                   ),

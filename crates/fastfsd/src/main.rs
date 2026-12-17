@@ -49,6 +49,11 @@ async fn main() -> anyhow::Result<()> {
     // 3. Advertise on LAN via mDNS
     let mut discovery = start_discovery(DiscoveryConfig::new(quic_port))?;
 
+    // 4. Register native Linux BlueZ Bluetooth RFCOMM Continuity server (zero Wi-Fi, zero cable!)
+    if let Err(e) = fastfsd::bluetooth::start_bluetooth_server(save_dir.clone()).await {
+        tracing::warn!("Bluetooth RFCOMM server unavailable: {e}");
+    }
+
     info!(
         hub_url = format!("http://{}:{}", hub.host_ip, hub.port),
         quic_port,
