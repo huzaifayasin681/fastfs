@@ -16,17 +16,20 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
 use axum::Router;
-use axum::body::Bytes;
-use axum::extract::{Query, State};
+use axum::body::{Body, Bytes};
+use axum::extract::{DefaultBodyLimit, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Json, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use core_net::{
     DEFAULT_ECOSYSTEM_PORT, DeviceTelemetry, EcosystemMessage, PairedDevice, PairingBundle,
     create_pairing_bundle, detect_local_ips, extract_otp_code, load_paired_devices, now_unix_secs,
     save_paired_devices, select_best_ip, verify_payload_hmac,
 };
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
+use tokio::fs::File as TokioFile;
+use tokio::io::{AsyncWriteExt, BufWriter};
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
 use tracing::{info, warn};
@@ -392,6 +395,87 @@ async fn handle_create_pairing(State(state): State<Arc<HubState>>, headers: Head
     Json(bundle).into_response()
 }
 
+#[derive(Deserialize)]
+struct RawUploadQuery {
+    name: Option<String>,
+}
+
+/// High-speed raw binary file upload (`PUT /api/upload-raw?name=...`) with 1 MiB BufWriter.
+/// Streams multi-gigabyte photos/videos from Pixel 9 to `~/Downloads/FastFS` at full Wi-Fi speed.
+async fn handle_upload_raw(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    Query(q): Query<RawUploadQuery>,
+    body: Body,
+) -> Response {
+    let Some(dev_id) = headers.get("x-fastfs-device").and_then(|v| v.to_str().ok()) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let Some(secret_hdr) = headers.get("x-fastfs-secret").and_then(|v| v.to_str().ok()) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let Some(expected) = find_paired_secret(&state, dev_id) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    if expected != secret_hdr {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+
+    let raw_name = q.name.unwrap_or_else(|| "pixel_upload.bin".to_string());
+    let clean_name = core_net::sanitize_upload_filename(&raw_name);
+    let save_dir = dirs::download_dir()
+        .or_else(dirs::home_dir)
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+        .join("FastFS");
+    let _ = std::fs::create_dir_all(&save_dir);
+    let mut target = save_dir.join(&clean_name);
+    if target.exists() {
+        target = core_fs::deduplicate_path(&target);
+    }
+
+    let Ok(file) = TokioFile::create(&target).await else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let mut writer = BufWriter::with_capacity(1024 * 1024, file);
+    let mut stream = body.into_data_stream();
+    let mut total: u64 = 0;
+
+    while let Some(chunk) = stream.next().await {
+        match chunk {
+            Ok(bytes) => {
+                if writer.write_all(&bytes).await.is_err() {
+                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                }
+                total += bytes.len() as u64;
+            }
+            Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+        }
+    }
+    if writer.flush().await.is_err() {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+
+    let saved_name = target
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&clean_name)
+        .to_string();
+    ubuntu::send_desktop_notification(
+        "Received from Pixel 9",
+        &format!(
+            "Saved {saved_name} ({:.1} MB)",
+            total as f64 / (1024.0 * 1024.0)
+        ),
+    );
+
+    Json(serde_json::json!({
+        "ok": true,
+        "file_name": saved_name,
+        "bytes": total
+    }))
+    .into_response()
+}
+
 /// Starts the Ecosystem Continuity Hub server on `port` (use `DEFAULT_ECOSYSTEM_PORT` or `0`).
 pub async fn start_ecosystem_hub(
     port: u16,
@@ -423,6 +507,8 @@ pub async fn start_ecosystem_hub(
         .route("/api/pair/create", post(handle_create_pairing))
         .route("/api/event", post(handle_event))
         .route("/api/clipboard", get(handle_get_clipboard))
+        .route("/api/upload-raw", put(handle_upload_raw))
+        .layer(DefaultBodyLimit::disable())
         .with_state(Arc::clone(&state));
 
     let shutdown_notify = Arc::new(Notify::new());

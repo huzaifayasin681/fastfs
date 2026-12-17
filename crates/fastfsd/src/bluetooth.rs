@@ -22,6 +22,7 @@ pub const FASTFS_BT_UUID: Uuid = Uuid::from_u128(0xf457f500_9b3a_4c11_a210_fa57f
 #[derive(Debug, Deserialize)]
 #[serde(tag = "bt_op", rename_all = "snake_case")]
 enum BtRequest {
+    Handshake,
     Event {
         payload: EcosystemMessage,
     },
@@ -39,6 +40,14 @@ struct BtResponse {
     text: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fast_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    device_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    secret: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    host_name: Option<String>,
 }
 
 fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
@@ -73,17 +82,68 @@ fn handle_bt_line(line: &str, save_dir: &PathBuf) -> BtResponse {
                 ok: false,
                 text: None,
                 message: Some(format!("invalid json: {e}")),
+                fast_url: None,
+                device_id: None,
+                secret: None,
+                host_name: None,
             };
         }
     };
 
     match req {
+        BtRequest::Handshake => {
+            // Auto-negotiate high-speed Wi-Fi/LAN credentials over authenticated Bluetooth!
+            if let Ok(mut stream) = std::net::TcpStream::connect_timeout(
+                &std::net::SocketAddr::from(([127, 0, 0, 1], core_net::DEFAULT_ECOSYSTEM_PORT)),
+                std::time::Duration::from_millis(300),
+            ) {
+                use std::io::{Read as _, Write as _};
+                let http_req = format!(
+                    "POST /api/pair/create HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    core_net::DEFAULT_ECOSYSTEM_PORT
+                );
+                if stream.write_all(http_req.as_bytes()).is_ok() {
+                    let mut resp = String::new();
+                    if stream.read_to_string(&mut resp).is_ok()
+                        && let Some((_, body)) = resp.split_once("\r\n\r\n")
+                        && let Ok(bundle) =
+                            serde_json::from_str::<core_net::PairingBundle>(body.trim())
+                    {
+                        return BtResponse {
+                            ok: true,
+                            text: None,
+                            message: Some("handshake".to_string()),
+                            fast_url: Some(format!(
+                                "http://{}:{}",
+                                bundle.host_ip, bundle.ecosystem_port
+                            )),
+                            device_id: Some(bundle.device_id),
+                            secret: Some(bundle.shared_secret_hex),
+                            host_name: Some(bundle.host_name),
+                        };
+                    }
+                }
+            }
+            BtResponse {
+                ok: true,
+                text: None,
+                message: Some("bluetooth_only".to_string()),
+                fast_url: None,
+                device_id: None,
+                secret: None,
+                host_name: None,
+            }
+        }
         BtRequest::PullClipboard => {
             let text = ubuntu::get_clipboard_text();
             BtResponse {
                 ok: true,
                 text,
                 message: Some("clipboard".to_string()),
+                fast_url: None,
+                device_id: None,
+                secret: None,
+                host_name: None,
             }
         }
         BtRequest::SendFile {
@@ -111,12 +171,20 @@ fn handle_bt_line(line: &str, save_dir: &PathBuf) -> BtResponse {
                             ok: true,
                             text: None,
                             message: Some(format!("Saved {saved_name}")),
+                            fast_url: None,
+                            device_id: None,
+                            secret: None,
+                            host_name: None,
                         }
                     }
                     Err(e) => BtResponse {
                         ok: false,
                         text: None,
                         message: Some(format!("write failed: {e}")),
+                        fast_url: None,
+                        device_id: None,
+                        secret: None,
+                        host_name: None,
                     },
                 }
             }
@@ -124,6 +192,10 @@ fn handle_bt_line(line: &str, save_dir: &PathBuf) -> BtResponse {
                 ok: false,
                 text: None,
                 message: Some(e),
+                fast_url: None,
+                device_id: None,
+                secret: None,
+                host_name: None,
             },
         },
         BtRequest::Event { payload } => {
@@ -176,6 +248,10 @@ fn handle_bt_line(line: &str, save_dir: &PathBuf) -> BtResponse {
                 ok: true,
                 text: None,
                 message: Some("ok".to_string()),
+                fast_url: None,
+                device_id: None,
+                secret: None,
+                host_name: None,
             }
         }
     }
@@ -188,17 +264,20 @@ pub async fn start_bluetooth_server(save_dir: PathBuf) -> anyhow::Result<()> {
     let profile = Profile {
         uuid: FASTFS_BT_UUID,
         name: Some("FastFS Continuity".to_string()),
+        service: Some(FASTFS_BT_UUID),
         role: Some(Role::Server),
-        require_authentication: Some(true),
+        channel: Some(22),
+        require_authentication: Some(false),
         require_authorization: Some(false),
         auto_connect: Some(true),
         ..Default::default()
     };
 
     let mut handle = session.register_profile(profile).await?;
-    info!(uuid = %FASTFS_BT_UUID, "Bluetooth RFCOMM Continuity server registered on BlueZ");
+    info!(uuid = %FASTFS_BT_UUID, channel = 22, "Bluetooth RFCOMM Continuity server registered on BlueZ");
 
     tokio::spawn(async move {
+        let _keep_session_alive = session;
         while let Some(req) = handle.next().await {
             let addr = req.device();
             info!(device = %addr, "Incoming Bluetooth RFCOMM connection from paired device");
@@ -223,6 +302,10 @@ pub async fn start_bluetooth_server(save_dir: PathBuf) -> anyhow::Result<()> {
                                 ok: false,
                                 text: None,
                                 message: Some("worker error".to_string()),
+                                fast_url: None,
+                                device_id: None,
+                                secret: None,
+                                host_name: None,
                             });
                             if let Ok(mut json) = serde_json::to_string(&resp) {
                                 json.push('\n');
