@@ -240,6 +240,7 @@ pub fn run() {
             commands::read_pixel_logcat,
             commands::ring_pixel_device,
             commands::create_pixel_pairing_qr,
+            commands::get_ecosystem_health,
         ])
         .run(tauri::generate_context!())
         .expect("error while running FastFS desktop application");

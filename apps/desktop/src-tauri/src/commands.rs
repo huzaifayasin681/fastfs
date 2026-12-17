@@ -1740,6 +1740,26 @@ pub async fn ring_pixel_device(serial: String) -> Result<(), String> {
         .map_err(|e| format!("ring_pixel_device panicked: {e}"))?
 }
 
+/// Queries the running `fastfsd` background daemon health & paired Pixel 9 status (<1 ms local check).
+#[tauri::command]
+pub fn get_ecosystem_health() -> Option<fastfsd::DaemonHealth> {
+    let mut stream = std::net::TcpStream::connect_timeout(
+        &std::net::SocketAddr::from(([127, 0, 0, 1], core_net::DEFAULT_ECOSYSTEM_PORT)),
+        Duration::from_millis(150),
+    )
+    .ok()?;
+    use std::io::{Read as _, Write as _};
+    let req = format!(
+        "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+        core_net::DEFAULT_ECOSYSTEM_PORT
+    );
+    stream.write_all(req.as_bytes()).ok()?;
+    let mut resp = String::new();
+    stream.read_to_string(&mut resp).ok()?;
+    let (_, body) = resp.split_once("\r\n\r\n")?;
+    serde_json::from_str::<fastfsd::DaemonHealth>(body.trim()).ok()
+}
+
 /// Generates a one-time HMAC-SHA256 QR pairing bundle for Pixel 9 Continuity Hub.
 /// Prefers the running background `fastfsd.service` on fixed port 45896 so UFW rules & 24/7 daemon stay consistent.
 #[tauri::command]

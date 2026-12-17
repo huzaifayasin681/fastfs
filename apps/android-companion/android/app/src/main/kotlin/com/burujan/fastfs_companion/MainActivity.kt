@@ -5,11 +5,14 @@ import android.app.Activity
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothSocket
+import android.content.ContentValues
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
+import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.util.Base64
 import androidx.core.app.ActivityCompat
@@ -31,7 +34,7 @@ class MainActivity : FlutterActivity() {
     private val channelName = "com.burujan.fastfs/bluetooth"
     private val serviceUuid = UUID.fromString("f457f500-9b3a-4c11-a210-fa57f5000001")
     private val pickFilesReqCode = 2026
-    private val ioExec = Executors.newCachedThreadPool()
+    private val ioExec = Executors.newFixedThreadPool(2)
 
     private var btSocket: BluetoothSocket? = null
     private var btWriter: OutputStreamWriter? = null
@@ -451,6 +454,110 @@ class MainActivity : FlutterActivity() {
                                 runOnUiThread { result.success(res) }
                             } catch (e: Exception) {
                                 runOnUiThread { result.error("BT_FILE", e.message ?: "File send failed", null) }
+                            }
+                        }
+                    }
+                    "listUbuntuDir" -> {
+                        val path = call.argument<String>("path") ?: ""
+                        ioExec.execute {
+                            try {
+                                val base = fastBaseUrl
+                                val devId = fastDeviceId
+                                val sec = fastSecret
+                                if (!fastWifiReady || base == null || devId == null || sec == null) {
+                                    throw IllegalStateException("Turbo Wi-Fi required to browse Ubuntu folders (allow port 45896/tcp on Ubuntu UFW).")
+                                }
+                                val enc = URLEncoder.encode(path, "UTF-8")
+                                val conn = URL("$base/api/fs/list?path=$enc").openConnection() as HttpURLConnection
+                                conn.requestMethod = "GET"
+                                conn.connectTimeout = 3000
+                                conn.readTimeout = 5000
+                                conn.setRequestProperty("X-FastFS-Device", devId)
+                                conn.setRequestProperty("X-FastFS-Secret", sec)
+                                val code = conn.responseCode
+                                if (code != 200) {
+                                    conn.disconnect()
+                                    throw IllegalStateException("Ubuntu HTTP $code")
+                                }
+                                val body = conn.inputStream.bufferedReader().readText()
+                                conn.disconnect()
+                                runOnUiThread { result.success(body) }
+                            } catch (e: Exception) {
+                                runOnUiThread { result.error("FS_LIST", e.message ?: "List failed", null) }
+                            }
+                        }
+                    }
+                    "downloadUbuntuFile" -> {
+                        val remotePath = call.argument<String>("path") ?: ""
+                        val fileName = call.argument<String>("name") ?: "download.bin"
+                        ioExec.execute {
+                            try {
+                                val base = fastBaseUrl
+                                val devId = fastDeviceId
+                                val sec = fastSecret
+                                if (!fastWifiReady || base == null || devId == null || sec == null) {
+                                    throw IllegalStateException("Turbo Wi-Fi required for file downloads")
+                                }
+                                val startNs = System.nanoTime()
+                                val enc = URLEncoder.encode(remotePath, "UTF-8")
+                                val conn = URL("$base/api/fs/download?path=$enc").openConnection() as HttpURLConnection
+                                conn.requestMethod = "GET"
+                                conn.connectTimeout = 4000
+                                conn.readTimeout = 120000
+                                conn.setRequestProperty("X-FastFS-Device", devId)
+                                conn.setRequestProperty("X-FastFS-Secret", sec)
+                                if (conn.responseCode != 200) {
+                                    val code = conn.responseCode
+                                    conn.disconnect()
+                                    throw IllegalStateException("Ubuntu HTTP $code")
+                                }
+
+                                var totalBytes = 0L
+                                val buf = ByteArray(256 * 1024)
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                                    val values = ContentValues().apply {
+                                        put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                                        put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/FastFS")
+                                    }
+                                    val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                                        ?: throw IllegalStateException("Could not create Download entry")
+                                    contentResolver.openOutputStream(uri)?.use { out ->
+                                        conn.inputStream.use { inp ->
+                                            while (true) {
+                                                val n = inp.read(buf)
+                                                if (n <= 0) break
+                                                out.write(buf, 0, n)
+                                                totalBytes += n
+                                            }
+                                            out.flush()
+                                        }
+                                    }
+                                } else {
+                                    val dir = java.io.File(
+                                        Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                                        "FastFS"
+                                    )
+                                    dir.mkdirs()
+                                    java.io.File(dir, fileName).outputStream().use { out ->
+                                        conn.inputStream.use { inp ->
+                                            while (true) {
+                                                val n = inp.read(buf)
+                                                if (n <= 0) break
+                                                out.write(buf, 0, n)
+                                                totalBytes += n
+                                            }
+                                            out.flush()
+                                        }
+                                    }
+                                }
+                                conn.disconnect()
+                                val elapsedSec = ((System.nanoTime() - startNs) / 1e9).coerceAtLeast(0.001)
+                                val mbPerSec = (totalBytes / (1024.0 * 1024.0)) / elapsedSec
+                                runOnUiThread {
+                                    result.success(mapOf("bytes" to totalBytes, "mbPerSec" to mbPerSec))
+                                }
+                            } catch (e: Exception) {
+                                runOnUiThread { result.error("FS_DL", e.message ?: "Download failed", null) }
                             }
                         }
                     }

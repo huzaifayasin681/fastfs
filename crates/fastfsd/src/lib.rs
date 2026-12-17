@@ -18,7 +18,7 @@ use std::sync::{Arc, RwLock};
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{Html, IntoResponse, Json, Response};
 use axum::routing::{get, post, put};
 use core_net::{
@@ -32,6 +32,7 @@ use tokio::fs::File as TokioFile;
 use tokio::io::{AsyncWriteExt, BufWriter};
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
+use tokio_util::io::ReaderStream;
 use tracing::{info, warn};
 
 /// Default path for the persistent device trust store (`~/.config/fastfs/paired_devices.json`).
@@ -476,6 +477,105 @@ async fn handle_upload_raw(
     .into_response()
 }
 
+#[derive(Deserialize)]
+struct FsPathQuery {
+    path: Option<String>,
+}
+
+fn verify_secret_headers(state: &HubState, headers: &HeaderMap) -> bool {
+    let Some(dev_id) = headers.get("x-fastfs-device").and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let Some(secret_hdr) = headers.get("x-fastfs-secret").and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let ok = find_paired_secret(state, dev_id).is_some_and(|expected| expected == secret_hdr);
+    if ok && let Ok(mut tel) = state.latest_telemetry.write() {
+        let entry = tel.get_or_insert_with(|| DeviceTelemetry {
+            device_name: "Pixel 9".to_string(),
+            model: "Pixel 9".to_string(),
+            transport: "wifi".to_string(),
+            ..Default::default()
+        });
+        entry.last_updated_unix_secs = now_unix_secs();
+    }
+    ok
+}
+
+/// Lists an Ubuntu directory for the paired Pixel 9 app using `core_fs::list_dir_immediate`.
+async fn handle_fs_list(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    Query(q): Query<FsPathQuery>,
+) -> Response {
+    if !verify_secret_headers(&state, &headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
+    let target = q
+        .path
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.clone());
+
+    let res = tokio::task::spawn_blocking(move || {
+        let entries = core_fs::list_dir_immediate(&target, false).map_err(|e| e.to_string())?;
+        Ok::<_, String>((target.to_string_lossy().into_owned(), entries))
+    })
+    .await;
+
+    match res {
+        Ok(Ok((resolved_path, entries))) => Json(serde_json::json!({
+            "path": resolved_path,
+            "home": home.to_string_lossy(),
+            "entries": entries
+        }))
+        .into_response(),
+        Ok(Err(err)) => (StatusCode::BAD_REQUEST, err).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+/// Streams an Ubuntu file directly to Pixel 9 with zero RAM buffering (`ReaderStream`).
+async fn handle_fs_download(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    Query(q): Query<FsPathQuery>,
+) -> Response {
+    if !verify_secret_headers(&state, &headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Some(raw_path) = q.path else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let target = PathBuf::from(&raw_path);
+    let Ok(file) = TokioFile::open(&target).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let size = file.metadata().await.map(|m| m.len()).unwrap_or(0);
+    let name = target
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("download.bin");
+    let stream = ReaderStream::with_capacity(file, 256 * 1024);
+
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    if let Ok(len_val) = HeaderValue::from_str(&size.to_string()) {
+        resp_headers.insert(header::CONTENT_LENGTH, len_val);
+    }
+    if let Ok(disp) = HeaderValue::from_str(&format!(
+        "attachment; filename=\"{}\"",
+        name.replace('"', "_")
+    )) {
+        resp_headers.insert(header::CONTENT_DISPOSITION, disp);
+    }
+    (resp_headers, Body::from_stream(stream)).into_response()
+}
+
 /// Starts the Ecosystem Continuity Hub server on `port` (use `DEFAULT_ECOSYSTEM_PORT` or `0`).
 pub async fn start_ecosystem_hub(
     port: u16,
@@ -508,6 +608,8 @@ pub async fn start_ecosystem_hub(
         .route("/api/event", post(handle_event))
         .route("/api/clipboard", get(handle_get_clipboard))
         .route("/api/upload-raw", put(handle_upload_raw))
+        .route("/api/fs/list", get(handle_fs_list))
+        .route("/api/fs/download", get(handle_fs_download))
         .layer(DefaultBodyLimit::disable())
         .with_state(Arc::clone(&state));
 

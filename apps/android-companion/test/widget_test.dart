@@ -2,10 +2,11 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:fastfs_companion/main.dart';
 
 void main() {
-  testWidgets('FastFS Companion renders Continuity UI',
+  testWidgets('FastFS Companion renders 3-tab OLED Slate UI',
       (WidgetTester tester) async {
     await tester.pumpWidget(const FastFsCompanionApp());
-    expect(find.text('FastFS Pixel 9 Companion'), findsOneWidget);
-    expect(find.text('Send Photos / Files to Ubuntu'), findsOneWidget);
+    expect(find.text('FastFS'), findsOneWidget);
+    expect(find.text('Send to Ubuntu'), findsOneWidget);
+    expect(find.text('Ubuntu Files'), findsWidgets);
   });
 }

@@ -249,6 +249,8 @@ export default function App() {
   const [diskUsageOpen, setDiskUsageOpen] = useState<boolean>(false);
   const [duplicatesOpen, setDuplicatesOpen] = useState<boolean>(false);
   const [pixelHubOpen, setPixelHubOpen] = useState<boolean>(false);
+  const [daemonPairedCount, setDaemonPairedCount] = useState<number>(0);
+  const [pixelOnline, setPixelOnline] = useState<boolean>(false);
   const [diffPair, setDiffPair] = useState<[FileEntry, FileEntry] | null>(null);
   const [cryptoModal, setCryptoModal] = useState<{
     mode: "encrypt" | "decrypt";
@@ -427,6 +429,28 @@ export default function App() {
     };
     void invoke("save_user_config", { config: cfg }).catch(() => {});
   }, [bookmarks, includeHidden, sortAsc, sortBy, viewMode]);
+
+  // Lightweight 5s poll of local fastfsd daemon health (<0.5ms loopback) to show live Pixel 9 status in sidebar.
+  useEffect(() => {
+    const poll = () => {
+      void invoke<{
+        paired_count: number;
+        latest_telemetry: { last_updated_unix_secs: number } | null;
+      } | null>("get_ecosystem_health")
+        .then((h) => {
+          if (!h) return;
+          setDaemonPairedCount(h.paired_count);
+          const now = Math.floor(Date.now() / 1000);
+          const recent =
+            h.latest_telemetry !== null && now - h.latest_telemetry.last_updated_unix_secs < 120;
+          setPixelOnline(recent);
+        })
+        .catch(() => {});
+    };
+    poll();
+    const id = setInterval(poll, 5000);
+    return () => clearInterval(id);
+  }, []);
 
   // Watch active directory whenever currentPath changes.
   useEffect(() => {
@@ -1776,6 +1800,30 @@ export default function App() {
                 </div>
               </div>
             )}
+
+            <button
+              onClick={() => setPixelHubOpen(true)}
+              className="w-full mb-2 text-left px-2.5 py-1.5 rounded-md bg-[#222222] hover:bg-[#2a2d34] border border-[#2f2f2f] transition-colors cursor-pointer"
+            >
+              <div className="flex items-center justify-between gap-1.5">
+                <span className="flex items-center gap-1.5 text-xs font-medium text-neutral-200">
+                  <Smartphone className="w-3.5 h-3.5 text-neutral-400" />
+                  Pixel 9 Hub
+                </span>
+                <span
+                  className={`text-[9px] font-mono px-1.5 py-0.5 rounded ${
+                    pixelOnline
+                      ? "bg-emerald-500/15 text-emerald-400"
+                      : "bg-[#2d2d2d] text-neutral-400"
+                  }`}
+                >
+                  {pixelOnline ? "ONLINE" : daemonPairedCount > 0 ? "PAIRED" : "READY"}
+                </span>
+              </div>
+              <div className="text-[10px] text-neutral-500 mt-0.5">
+                Bluetooth + Turbo Wi-Fi • fastfsd
+              </div>
+            </button>
 
             {nearbyPeers.length === 0 ? (
               <div className="px-2.5 py-1 text-xs text-neutral-500">No peers online</div>
