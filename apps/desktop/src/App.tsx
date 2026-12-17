@@ -44,6 +44,7 @@ import {
   Scissors,
   Search,
   Send,
+  Smartphone,
   Sparkles,
   Trash2,
   Undo2,
@@ -103,6 +104,7 @@ const LazyDiffModal = lazy(() =>
 const LazyCryptoModal = lazy(() =>
   import("./ToolsModals").then((m) => ({ default: m.CryptoModal })),
 );
+const LazyPixelHubModal = lazy(() => import("./PixelHubModal"));
 import {
   buildBreadcrumbs,
   formatBytes,
@@ -246,6 +248,7 @@ export default function App() {
   const [batchRenameOpen, setBatchRenameOpen] = useState<boolean>(false);
   const [diskUsageOpen, setDiskUsageOpen] = useState<boolean>(false);
   const [duplicatesOpen, setDuplicatesOpen] = useState<boolean>(false);
+  const [pixelHubOpen, setPixelHubOpen] = useState<boolean>(false);
   const [diffPair, setDiffPair] = useState<[FileEntry, FileEntry] | null>(null);
   const [cryptoModal, setCryptoModal] = useState<{
     mode: "encrypt" | "decrypt";
@@ -2090,6 +2093,14 @@ export default function App() {
               <QrCode className="w-3.5 h-3.5" />
               <span className="hidden lg:inline">QR Drop</span>
             </button>
+            <button
+              onClick={() => setPixelHubOpen(true)}
+              title="Pixel 9 / Android Continuity Hub"
+              className="h-7 px-2.5 rounded-md text-xs font-medium flex items-center gap-1.5 border transition-colors cursor-pointer bg-[#2a2a2a] border-[#3a3a3a] text-neutral-200 hover:bg-[#333333]"
+            >
+              <Smartphone className="w-3.5 h-3.5" />
+              <span className="hidden lg:inline">Pixel 9</span>
+            </button>
           </div>
 
           {/* Type-to-Search Filter Box */}
@@ -2749,6 +2760,31 @@ export default function App() {
                       <span>Extract Here</span>
                     </button>
                   )}
+                  {getFileExt(contextMenu.entry.name) === "apk" && (
+                    <button
+                      onClick={() => {
+                        const target = contextMenu.entry;
+                        setContextMenu(null);
+                        if (!target) return;
+                        void invoke<Array<{ serial: string }>>("get_android_devices")
+                          .then((devs) => {
+                            if (!devs.length) {
+                              setErrorMsg("No Pixel / Android device connected via ADB");
+                              return;
+                            }
+                            showToast(`Installing ${target.name} on Pixel 9...`);
+                            return invoke<string>("install_apk_on_pixel", {
+                              serial: devs[0].serial,
+                              apkPath: target.path,
+                            }).then(() => showToast(`Installed ${target.name} on Pixel 9!`));
+                          })
+                          .catch((err) => setErrorMsg(String(err)));
+                      }}
+                      className="w-full px-3 py-1.5 flex items-center justify-between hover:bg-[#323235] text-neutral-100 cursor-pointer"
+                    >
+                      <span>Install APK on Pixel 9</span>
+                    </button>
+                  )}
                 </>
               )}
               <button
@@ -3314,6 +3350,16 @@ export default function App() {
               void loadDirectory(currentPath, includeHidden, false, true);
             }}
             onClose={() => setCryptoModal(null)}
+          />
+        </Suspense>
+      )}
+
+      {pixelHubOpen && (
+        <Suspense fallback={null}>
+          <LazyPixelHubModal
+            currentLocalDir={currentPath}
+            onToast={(msg) => showToast(msg)}
+            onClose={() => setPixelHubOpen(false)}
           />
         </Suspense>
       )}

@@ -16,6 +16,7 @@ tauri-build = { version = "2", features = [] }
 core-fs = { path = "../../../crates/core-fs" }
 core-net = { path = "../../../crates/core-net" }
 core-media = { workspace = true }
+fastfsd = { workspace = true }
 dirs = "6"
 notify = { version = "9", default-features = false }
 serde = { workspace = true }

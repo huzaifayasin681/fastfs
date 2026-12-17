@@ -239,6 +239,41 @@ export interface ContentSearchResponse {
   elapsed_ms: number;
 }
 
+export interface AndroidDeviceInfo {
+  serial: string;
+  model: string;
+  transport: string;
+  battery_percent: number | null;
+  is_charging: boolean;
+  storage_free_bytes: number | null;
+  storage_total_bytes: number | null;
+  wifi_ip: string | null;
+}
+
+export interface AndroidFileEntry {
+  name: string;
+  path: string;
+  is_dir: boolean;
+  size_bytes: number;
+}
+
+export interface CameraSyncReport {
+  synced_files: number;
+  skipped_existing: number;
+  destination_dir: string;
+}
+
+export interface PairingBundle {
+  host_name: string;
+  host_ip: string;
+  ecosystem_port: number;
+  quic_port: number;
+  device_id: string;
+  shared_secret_hex: string;
+  pair_url: string;
+  qr_svg: string;
+}
+
 export interface IndexStats {
   root: string;
   total_entries: number;

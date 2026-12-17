@@ -22,8 +22,15 @@ use core_media::{
     read_image_meta,
 };
 use core_net::{
-    DiscoveryHandle, PeerInfo, QuicReceiverHandle, TransferSummary, WebDropHandle, WebDropInfo,
-    send_paths, start_web_drop_with_pin as core_start_web_drop_with_pin,
+    DiscoveryHandle, PairingBundle, PeerInfo, QuicReceiverHandle, TransferSummary, WebDropHandle,
+    WebDropInfo, send_paths, start_web_drop_with_pin as core_start_web_drop_with_pin,
+};
+use fastfsd::EcosystemHubHandle;
+use fastfsd::adb::{
+    AndroidDeviceInfo, AndroidFileEntry, CameraSyncReport,
+    capture_pixel_screenshot as adb_screenshot, detect_android_devices, enable_wireless_adb,
+    install_apk, launch_scrcpy, list_android_dir, pull_android_file, push_android_file,
+    read_logcat_tail, ring_android_device, sync_camera_roll,
 };
 use notify::{Config, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
@@ -71,6 +78,7 @@ pub struct AppState {
     pub discovery: Mutex<Option<DiscoveryHandle>>,
     pub receiver: Mutex<Option<QuicReceiverHandle>>,
     pub web_drop: Mutex<Option<WebDropHandle>>,
+    pub ecosystem_hub: Mutex<Option<EcosystemHubHandle>>,
     pub local_network: RwLock<LocalNetworkInfo>,
     pub pending_offers: Mutex<HashMap<String, oneshot::Sender<bool>>>,
     pub search_index: RwLock<SearchIndex>,
@@ -92,6 +100,11 @@ impl AppState {
             handle.shutdown();
         }
         if let Ok(mut guard) = self.web_drop.lock()
+            && let Some(handle) = guard.take()
+        {
+            handle.shutdown();
+        }
+        if let Ok(mut guard) = self.ecosystem_hub.lock()
             && let Some(handle) = guard.take()
         {
             handle.shutdown();
@@ -1608,6 +1621,142 @@ pub async fn read_files_for_diff(
     })
     .await
     .map_err(|e| format!("read_files_for_diff worker panicked: {e}"))?
+}
+
+/// Detects connected Pixel 9 / Android devices (USB + Wireless ADB) with battery & storage telemetry.
+#[tauri::command]
+pub async fn get_android_devices() -> Result<Vec<AndroidDeviceInfo>, String> {
+    tauri::async_runtime::spawn_blocking(detect_android_devices)
+        .await
+        .map_err(|e| format!("get_android_devices panicked: {e}"))
+}
+
+/// Switches a USB-connected Pixel 9 to Wireless ADB (`tcpip:5555`) and connects over LAN.
+#[tauri::command]
+pub async fn enable_pixel_wireless_adb(serial: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || enable_wireless_adb(&serial))
+        .await
+        .map_err(|e| format!("enable_pixel_wireless_adb panicked: {e}"))?
+}
+
+/// Launches low-latency Pixel 9 screen mirroring (`scrcpy`).
+#[tauri::command]
+pub fn mirror_pixel_screen(serial: String) -> Result<(), String> {
+    launch_scrcpy(&serial)
+}
+
+/// Grabs a Pixel 9 screenshot, saves to `~/Pictures/Pixel9/Screenshots/`, and copies to Ubuntu clipboard.
+#[tauri::command]
+pub async fn capture_pixel_screenshot(serial: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let dir = dirs::picture_dir()
+            .or_else(dirs::home_dir)
+            .unwrap_or_else(|| PathBuf::from("/tmp"))
+            .join("Pixel9")
+            .join("Screenshots");
+        adb_screenshot(&serial, &dir).map(|p| p.to_string_lossy().into_owned())
+    })
+    .await
+    .map_err(|e| format!("capture_pixel_screenshot panicked: {e}"))?
+}
+
+/// Incrementally syncs new photos/videos from Pixel 9 `/sdcard/DCIM/Camera` into `~/Pictures/Pixel9/Camera`.
+#[tauri::command]
+pub async fn sync_pixel_camera(serial: String) -> Result<CameraSyncReport, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let dir = dirs::picture_dir()
+            .or_else(dirs::home_dir)
+            .unwrap_or_else(|| PathBuf::from("/tmp"))
+            .join("Pixel9")
+            .join("Camera");
+        sync_camera_roll(&serial, &dir)
+    })
+    .await
+    .map_err(|e| format!("sync_pixel_camera panicked: {e}"))?
+}
+
+/// Installs an `.apk` file onto Pixel 9 via `adb install -r`.
+#[tauri::command]
+pub async fn install_apk_on_pixel(serial: String, apk_path: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || install_apk(&serial, Path::new(&apk_path)))
+        .await
+        .map_err(|e| format!("install_apk_on_pixel panicked: {e}"))?
+}
+
+/// Lists a directory on Pixel 9 (`/sdcard/...`) over ADB.
+#[tauri::command]
+pub async fn list_pixel_dir(
+    serial: String,
+    remote_path: String,
+) -> Result<Vec<AndroidFileEntry>, String> {
+    tauri::async_runtime::spawn_blocking(move || list_android_dir(&serial, &remote_path))
+        .await
+        .map_err(|e| format!("list_pixel_dir panicked: {e}"))?
+}
+
+/// Pulls a file from Pixel 9 into `local_dir`.
+#[tauri::command]
+pub async fn pull_pixel_file(
+    serial: String,
+    remote_path: String,
+    local_dir: String,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        pull_android_file(&serial, &remote_path, Path::new(&local_dir))
+            .map(|p| p.to_string_lossy().into_owned())
+    })
+    .await
+    .map_err(|e| format!("pull_pixel_file panicked: {e}"))?
+}
+
+/// Pushes a local Ubuntu file onto Pixel 9 (`/sdcard/Download/`).
+#[tauri::command]
+pub async fn push_pixel_file(
+    serial: String,
+    local_path: String,
+    remote_dir: Option<String>,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let dest = remote_dir.unwrap_or_else(|| "/sdcard/Download/".to_string());
+        push_android_file(&serial, Path::new(&local_path), &dest)
+    })
+    .await
+    .map_err(|e| format!("push_pixel_file panicked: {e}"))?
+}
+
+/// Reads the latest lines of `adb logcat` from Pixel 9.
+#[tauri::command]
+pub async fn read_pixel_logcat(serial: String, lines: Option<usize>) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || read_logcat_tail(&serial, lines.unwrap_or(120)))
+        .await
+        .map_err(|e| format!("read_pixel_logcat panicked: {e}"))?
+}
+
+/// Wakes and rings Pixel 9 to help locate it.
+#[tauri::command]
+pub async fn ring_pixel_device(serial: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || ring_android_device(&serial))
+        .await
+        .map_err(|e| format!("ring_pixel_device panicked: {e}"))?
+}
+
+/// Generates a one-time HMAC-SHA256 QR pairing bundle for Pixel 9 Continuity Hub.
+#[tauri::command]
+pub fn create_pixel_pairing_qr(state: State<'_, Arc<AppState>>) -> Result<PairingBundle, String> {
+    let quic_port = state
+        .local_network
+        .read()
+        .map(|g| g.quic_port)
+        .unwrap_or(45890);
+    let guard = state
+        .ecosystem_hub
+        .lock()
+        .map_err(|_| "failed to lock ecosystem_hub".to_string())?;
+    let hub = guard.as_ref().ok_or_else(|| {
+        "Ecosystem Continuity Hub is starting up; try again in a second".to_string()
+    })?;
+    hub.create_and_register_pairing(quic_port)
+        .map_err(|e| e.to_string())
 }
 
 /// Returns an optional initial directory passed via CLI argument (`fastfs /path` or `file:///path`).

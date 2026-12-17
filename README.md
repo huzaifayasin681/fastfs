@@ -6,8 +6,9 @@
   <p>
     <img src="https://img.shields.io/badge/Rust-Edition%202024-orange?logo=rust" alt="Rust Edition 2024" />
     <img src="https://img.shields.io/badge/Tauri-v2-24C8DB?logo=tauri" alt="Tauri v2" />
-    <img src="https://img.shields.io/badge/Linux%20.deb-7.45%20MiB-2563eb" alt="Linux .deb size" />
-    <img src="https://img.shields.io/badge/Tests-56%2F56%20Passing-22c55e" alt="Tests Passing" />
+    <img src="https://img.shields.io/badge/Linux%20.deb-7.69%20MiB-2563eb" alt="Linux .deb size" />
+    <img src="https://img.shields.io/badge/fastfsd%20Daemon-8.1%20MiB%20RAM-22c55e" alt="fastfsd RAM" />
+    <img src="https://img.shields.io/badge/Tests-61%2F61%20Passing-22c55e" alt="Tests Passing" />
     <img src="https://img.shields.io/badge/License-MIT-blue" alt="MIT License" />
   </p>
 </div>
@@ -73,6 +74,12 @@ Measured on Ubuntu Linux (`x86_64`, 8 logical cores, Rust `1.99.1`, `lto = "thin
 - **Lazy-Loaded Viewers:** Markdown (`Rendered / Raw`), PDF (`pdfjs-dist` with page jump & native touchpad pinch-zoom), Images (zoom, drag-to-pan, rotate, `←`/`→` folder browse), syntax-highlighted Code, and HTML5 Audio/Video — **0 ms startup overhead** when closed.
 - **Parallel Rust Image Converter (`core-media`):** Batch convert across all CPU cores to **WebP, JPG, PNG, BMP, ICO, GIF, TIFF** with quality slider, aspect-preserving downscale, automatic EXIF/GPS stripping, size-savings report, and **Combine Images to PDF**.
 
+### Ubuntu ↔ Android (Pixel 9) Ecosystem Daemon (`fastfsd`)
+- **8.1 MiB Background Daemon (`systemd --user`):** Runs silently on login (`fastfsd.service`) keeping QUIC AirDrop, mDNS discovery, and the authenticated **HMAC-SHA256 Continuity Hub** alive 24/7 even when the desktop window is closed.
+- **Pixel 9 / Android Continuity Hub:** One-time QR pairing for **Universal Clipboard**, **Automatic 2FA / OTP Forwarding**, **Browser Link Handoff**, **Desktop Notification Mirroring**, **Incoming Call Auto-Pause (MPRIS)**, and **Media / Volume / Lock Remote**.
+- **Built-in Pixel 9 ADB Bridge:** Live battery/storage telemetry, one-click **Wireless ADB**, low-latency **Screen Mirroring (`scrcpy`)**, **Grab Screenshot → Ubuntu Clipboard (`Ctrl+V`)**, **Incremental Camera Roll Sync**, wireless `/sdcard` browsing, **One-Click APK Install**, **Find / Ring Pixel**, and **Live Logcat**.
+- **Flutter Android Companion App (`apps/android-companion/`):** Ready-to-build Material 3 dark-graphite companion app for Pixel 9.
+
 ### LAN AirDrop & Zero-Install Mobile QR Drop
 - **Zero-Config LAN AirDrop:** Automatic mDNS peer discovery (`_fastfs._udp.local.`) + encrypted **QUIC (TLS 1.3)** streaming Zstd `tar` transfers with interactive Accept/Decline consent modal.
 - **Zero-Install Mobile QR Web Drop:** Scan a QR code from any iPhone or Android browser on the same Wi-Fi (or offline hotspot) to upload multi-GB files via raw binary streaming (optional 4-digit PIN), download folders as native `.zip` archives, or exchange **LAN Clipboard / Text Snippets** instantaneously.
@@ -87,9 +94,11 @@ file-explorer/
 │   ├── core-fs/        # Parallel scanner, zero-copy copier, search index, archive, disk usage, duplicates
 │   ├── core-net/       # mDNS discovery, QUIC TLS 1.3 + Zstd streaming, Axum QR Web Drop server
 │   ├── core-media/     # Parallel Rust image converter (7 formats) & pure-Rust multi-image PDF builder
+│   ├── fastfsd/        # 8.1 MiB Ubuntu systemd background daemon & Pixel 9 ADB/Continuity bridge
 │   └── cli-bench/      # Production CLI (copy, scan, discover, send, receive, web-drop, benchmarks)
 ├── apps/
-│   └── desktop/        # Tauri v2 + React 19 + TypeScript + Tailwind v4 + TanStack Virtual desktop app
+│   ├── desktop/        # Tauri v2 + React 19 + TypeScript + Tailwind v4 + TanStack Virtual desktop app
+│   └── android-companion/ # Flutter Android (Pixel 9) Continuity Companion app
 └── reports/            # Phase 1–10 verification reports & benchmark logs
 ```
 

@@ -165,6 +165,13 @@ pub fn run() {
                 if let Ok(mut guard) = state.receiver.lock() {
                     *guard = Some(receiver);
                 }
+
+                // Start embedded Ecosystem Continuity Hub if standalone `fastfsd` isn't already bound.
+                if let Ok(hub) = fastfsd::start_default_ecosystem_hub().await
+                    && let Ok(mut guard) = state.ecosystem_hub.lock()
+                {
+                    *guard = Some(hub);
+                }
             });
 
             Ok(())
@@ -221,6 +228,18 @@ pub fn run() {
             commands::decrypt_file_cmd,
             commands::set_web_drop_text,
             commands::read_files_for_diff,
+            commands::get_android_devices,
+            commands::enable_pixel_wireless_adb,
+            commands::mirror_pixel_screen,
+            commands::capture_pixel_screenshot,
+            commands::sync_pixel_camera,
+            commands::install_apk_on_pixel,
+            commands::list_pixel_dir,
+            commands::pull_pixel_file,
+            commands::push_pixel_file,
+            commands::read_pixel_logcat,
+            commands::ring_pixel_device,
+            commands::create_pixel_pairing_qr,
         ])
         .run(tauri::generate_context!())
         .expect("error while running FastFS desktop application");

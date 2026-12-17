@@ -4,6 +4,7 @@ members = [
     "crates/core-fs",
     "crates/core-net",
     "crates/core-media",
+    "crates/fastfsd",
     "crates/cli-bench",
     "apps/desktop/src-tauri",
 ]
@@ -18,6 +19,7 @@ license = "MIT OR Apache-2.0"
 core-fs = { path = "crates/core-fs" }
 core-net = { path = "crates/core-net" }
 core-media = { path = "crates/core-media" }
+fastfsd = { path = "crates/fastfsd" }
 
 tokio = { version = "1", default-features = false }
 rayon = "1"

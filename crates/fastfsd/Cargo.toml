@@ -1,0 +1,30 @@
+[package]
+name = "fastfsd"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[lib]
+name = "fastfsd"
+path = "src/lib.rs"
+
+[[bin]]
+name = "fastfsd"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+axum = { workspace = true }
+core-fs = { workspace = true }
+core-net = { workspace = true }
+dirs = "6"
+hostname = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["macros", "net", "rt", "rt-multi-thread", "signal", "sync", "time"] }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

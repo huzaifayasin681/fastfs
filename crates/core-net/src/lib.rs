@@ -1,6 +1,7 @@
 //! LAN peer discovery (mDNS) and high-speed QUIC transfer engine (`core-net`).
 
 pub mod discovery;
+pub mod ecosystem;
 pub mod transfer;
 pub mod web_drop;
 
@@ -9,6 +10,11 @@ use thiserror::Error;
 pub use discovery::{
     DiscoveryConfig, DiscoveryHandle, PROTOCOL_VERSION, PeerEvent, PeerInfo, SERVICE_TYPE,
     detect_local_ips, sanitize_dns_label, select_best_ip, start_discovery,
+};
+pub use ecosystem::{
+    DEFAULT_ECOSYSTEM_PORT, DeviceTelemetry, EcosystemMessage, PairedDevice, PairingBundle,
+    create_pairing_bundle, extract_otp_code, generate_shared_secret_hex, load_paired_devices,
+    now_unix_secs, save_paired_devices, sign_payload_hmac, verify_payload_hmac,
 };
 pub use transfer::{
     IncomingTransferRequest, QuicReceiverHandle, TransferDecision, TransferOffer, TransferSummary,
