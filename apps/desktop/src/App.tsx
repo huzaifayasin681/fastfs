@@ -2753,6 +2753,24 @@ export default function App() {
           >
             <span>Open in VS Code</span>
           </button>
+          <button
+            onClick={() => {
+              setContextMenu(null);
+              void invoke<number>("organize_folder_by_type", { dirPath: currentPath })
+                .then((n) => {
+                  showToast(
+                    n > 0
+                      ? `Organized ${n} file(s) into Images/Videos/Documents/Archives`
+                      : "Folder already organized",
+                  );
+                  void loadDirectory(currentPath, includeHidden, false, true);
+                })
+                .catch((err) => setErrorMsg(String(err)));
+            }}
+            className="w-full px-3 py-1.5 flex items-center justify-between hover:bg-[#323235] cursor-pointer"
+          >
+            <span>Auto-Organize Folder by Type</span>
+          </button>
 
           {contextMenu.entry && (
             <>
@@ -3022,6 +3040,32 @@ export default function App() {
                 ))
               )}
               <div className="my-1 border-t border-[#333336]" />
+              <button
+                onClick={() => {
+                  const files =
+                    selectedEntries.length > 0
+                      ? selectedEntries.filter((e) => !e.is_dir).map((e) => e.path)
+                      : contextMenu.entry && !contextMenu.entry.is_dir
+                        ? [contextMenu.entry.path]
+                        : [];
+                  setContextMenu(null);
+                  if (files.length === 0) {
+                    showToast("Select one or more files to send to Pixel 9");
+                    return;
+                  }
+                  void invoke<number>("send_files_to_pixel", { paths: files })
+                    .then((n) =>
+                      showToast(
+                        `Sending ${n} file(s) to Pixel 9 → Downloads/FastFS/<Type>`,
+                      ),
+                    )
+                    .catch((err) => setErrorMsg(String(err)));
+                }}
+                className="w-full px-3 py-1.5 flex items-center justify-between hover:bg-[#323235] text-emerald-300 cursor-pointer"
+              >
+                <span>Send to Pixel 9</span>
+                <Smartphone className="w-3.5 h-3.5" />
+              </button>
               <button
                 onClick={() => {
                   setContextMenu(null);

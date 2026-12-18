@@ -4,7 +4,7 @@
 //! Ubuntu (`fastfsd`) and Pixel 9 (`FastFS` native Android app) over standard
 //! Bluetooth pairing (RFCOMM SPP UUID `f457f500-9b3a-4c11-a210-fa57f5000001`).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use bluer::rfcomm::{Profile, Role};
 use core_net::{EcosystemMessage, extract_otp_code, sanitize_upload_filename};
@@ -74,7 +74,7 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-fn handle_bt_line(line: &str, save_dir: &PathBuf) -> BtResponse {
+fn handle_bt_line(line: &str, save_dir: &Path) -> BtResponse {
     let req: BtRequest = match serde_json::from_str(line) {
         Ok(r) => r,
         Err(e) => {
@@ -152,8 +152,10 @@ fn handle_bt_line(line: &str, save_dir: &PathBuf) -> BtResponse {
         } => match decode_base64(&data_base64) {
             Ok(bytes) => {
                 let clean = sanitize_upload_filename(&file_name);
-                let _ = std::fs::create_dir_all(save_dir);
-                let mut target = save_dir.join(&clean);
+                let category = crate::categorize_filename(&clean);
+                let cat_dir = save_dir.join(category);
+                let _ = std::fs::create_dir_all(&cat_dir);
+                let mut target = cat_dir.join(&clean);
                 if target.exists() {
                     target = core_fs::deduplicate_path(&target);
                 }
@@ -164,8 +166,8 @@ fn handle_bt_line(line: &str, save_dir: &PathBuf) -> BtResponse {
                             .and_then(|s| s.to_str())
                             .unwrap_or(&clean);
                         ubuntu::send_desktop_notification(
-                            "Received via Bluetooth",
-                            &format!("Saved {saved_name} to Downloads/FastFS"),
+                            &format!("Received via Bluetooth ({category})"),
+                            &format!("Saved {saved_name} → FastFS/{category}"),
                         );
                         BtResponse {
                             ok: true,
@@ -342,9 +344,9 @@ mod tests {
         let dir = tempdir().expect("tempdir");
         let line =
             r#"{"bt_op":"send_file","file_name":"../note.txt","data_base64":"SGVsbG8gRmFzdEZT"}"#;
-        let resp = handle_bt_line(line, &dir.path().to_path_buf());
+        let resp = handle_bt_line(line, dir.path());
         assert!(resp.ok);
-        let saved = dir.path().join("note.txt");
+        let saved = dir.path().join("Documents").join("note.txt");
         assert_eq!(std::fs::read(&saved).expect("read"), b"Hello FastFS");
     }
 }

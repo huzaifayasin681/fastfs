@@ -2,6 +2,8 @@ package com.burujan.fastfs_companion
 
 import android.Manifest
 import android.app.Activity
+import android.app.NotificationChannel
+import android.app.NotificationManager
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothSocket
@@ -16,9 +18,11 @@ import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.util.Base64
 import androidx.core.app.ActivityCompat
+import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
 import org.json.JSONObject
 import java.io.BufferedReader
@@ -29,12 +33,21 @@ import java.net.URL
 import java.net.URLEncoder
 import java.util.UUID
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 class MainActivity : FlutterActivity() {
     private val channelName = "com.burujan.fastfs/bluetooth"
+    private val progressChannelName = "com.burujan.fastfs/progress"
+    private val notifChannelId = "fastfs_transfers"
     private val serviceUuid = UUID.fromString("f457f500-9b3a-4c11-a210-fa57f5000001")
     private val pickFilesReqCode = 2026
+
     private val ioExec = Executors.newFixedThreadPool(2)
+    private val pollExec = Executors.newSingleThreadScheduledExecutor()
+    private var pollTask: ScheduledFuture<*>? = null
+    private val pollingBusy = AtomicBoolean(false)
 
     private var btSocket: BluetoothSocket? = null
     private var btWriter: OutputStreamWriter? = null
@@ -45,18 +58,103 @@ class MainActivity : FlutterActivity() {
     private var fastSecret: String? = null
     private var fastWifiReady: Boolean = false
 
+    private var progressSink: EventChannel.EventSink? = null
     private var pendingSharedText: String? = null
     private var pendingSharedUris: MutableList<Uri> = mutableListOf()
     private var pendingFilePickerResult: MethodChannel.Result? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        ensureNotificationChannel()
         handleIncomingIntent(intent)
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         handleIncomingIntent(intent)
+    }
+
+    private fun ensureNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val mgr = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+            val ch = NotificationChannel(
+                notifChannelId,
+                "FastFS File Transfers",
+                NotificationManager.IMPORTANCE_LOW
+            )
+            ch.description = "Live upload and download progress with Ubuntu FastFS"
+            mgr.createNotificationChannel(ch)
+        }
+    }
+
+    private fun updateTransferNotification(
+        title: String,
+        subtitle: String,
+        percent: Int,
+        ongoing: Boolean
+    ) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
+        val mgr = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+        val builder = NotificationCompat.Builder(this, notifChannelId)
+            .setSmallIcon(android.R.drawable.stat_sys_download)
+            .setContentTitle(title)
+            .setContentText(subtitle)
+            .setOnlyAlertOnce(true)
+            .setOngoing(ongoing)
+        if (ongoing) {
+            builder.setProgress(100, percent.coerceIn(0, 100), percent < 0)
+        } else {
+            builder.setProgress(0, 0, false).setAutoCancel(true)
+        }
+        mgr.notify(4589, builder.build())
+    }
+
+    private fun emitProgress(
+        direction: String,
+        fileName: String,
+        bytesDone: Long,
+        totalBytes: Long,
+        mbPerSec: Double,
+        done: Boolean,
+        category: String
+    ) {
+        val pct = if (totalBytes > 0) ((bytesDone * 100) / totalBytes).toInt().coerceIn(0, 100) else 0
+        val payload = mapOf(
+            "direction" to direction,
+            "fileName" to fileName,
+            "bytesDone" to bytesDone,
+            "totalBytes" to totalBytes,
+            "percent" to pct,
+            "mbPerSec" to mbPerSec,
+            "done" to done,
+            "category" to category
+        )
+        runOnUiThread {
+            progressSink?.success(payload)
+        }
+        val arrow = if (direction == "upload") "Sending to Ubuntu" else "Receiving from Ubuntu"
+        val sub = if (done) {
+            "$fileName → FastFS/$category (${String.format("%.1f", mbPerSec)} MB/s)"
+        } else {
+            "$fileName • $pct% (${String.format("%.1f", mbPerSec)} MB/s)"
+        }
+        updateTransferNotification(arrow, sub, pct, !done)
+    }
+
+    private fun categorizeFilename(fileName: String): String {
+        val ext = fileName.substringAfterLast('.', "").lowercase()
+        return when (ext) {
+            "jpg", "jpeg", "png", "webp", "gif", "heic", "heif", "svg", "bmp", "avif", "ico", "tif", "tiff" -> "Images"
+            "mp4", "mkv", "mov", "webm", "avi", "m4v", "3gp" -> "Videos"
+            "mp3", "wav", "flac", "ogg", "m4a", "aac", "opus" -> "Audio"
+            "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "md", "csv", "rtf", "odt", "epub" -> "Documents"
+            "zip", "tar", "gz", "tgz", "bz2", "xz", "7z", "rar", "zst", "deb", "apk", "iso" -> "Archives"
+            else -> "Other"
+        }
     }
 
     private fun handleIncomingIntent(intent: Intent?) {
@@ -90,14 +188,18 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    private fun resolveFileName(uri: Uri): String {
+    private fun resolveFileMeta(uri: Uri): Pair<String, Long> {
+        var name = uri.lastPathSegment?.substringAfterLast('/') ?: "file.bin"
+        var size = -1L
         contentResolver.query(uri, null, null, null, null)?.use { cursor ->
-            val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-            if (idx >= 0 && cursor.moveToFirst()) {
-                return cursor.getString(idx) ?: "file.bin"
+            val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+            val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+            if (cursor.moveToFirst()) {
+                if (nameIdx >= 0) name = cursor.getString(nameIdx) ?: name
+                if (sizeIdx >= 0) size = cursor.getLong(sizeIdx)
             }
         }
-        return uri.lastPathSegment?.substringAfterLast('/') ?: "file.bin"
+        return Pair(name, size)
     }
 
     private fun hasBtPermission(): Boolean {
@@ -108,13 +210,17 @@ class MainActivity : FlutterActivity() {
         ) == PackageManager.PERMISSION_GRANTED
     }
 
-    private fun requestBtPermission() {
+    private fun requestRuntimePermissions() {
+        val perms = mutableListOf<String>()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            ActivityCompat.requestPermissions(
-                this,
-                arrayOf(Manifest.permission.BLUETOOTH_CONNECT, Manifest.permission.BLUETOOTH_SCAN),
-                1001
-            )
+            perms.add(Manifest.permission.BLUETOOTH_CONNECT)
+            perms.add(Manifest.permission.BLUETOOTH_SCAN)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            perms.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        if (perms.isNotEmpty()) {
+            ActivityCompat.requestPermissions(this, perms.toTypedArray(), 1001)
         }
     }
 
@@ -137,9 +243,126 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    private fun startOutgoingPollLoop() {
+        pollTask?.cancel(false)
+        pollTask = pollExec.scheduleWithFixedDelay({
+            val base = fastBaseUrl ?: return@scheduleWithFixedDelay
+            val devId = fastDeviceId ?: return@scheduleWithFixedDelay
+            val sec = fastSecret ?: return@scheduleWithFixedDelay
+            if (!fastWifiReady || !pollingBusy.compareAndSet(false, true)) return@scheduleWithFixedDelay
+            try {
+                val conn = URL("$base/api/outgoing").openConnection() as HttpURLConnection
+                conn.requestMethod = "GET"
+                conn.connectTimeout = 1500
+                conn.readTimeout = 2000
+                conn.setRequestProperty("X-FastFS-Device", devId)
+                conn.setRequestProperty("X-FastFS-Secret", sec)
+                if (conn.responseCode == 200) {
+                    val body = conn.inputStream.bufferedReader().readText()
+                    conn.disconnect()
+                    val items = JSONObject(body).optJSONArray("items")
+                    if (items != null && items.length() > 0) {
+                        for (i in 0 until items.length()) {
+                            val obj = items.getJSONObject(i)
+                            val id = obj.getLong("id")
+                            val rPath = obj.getString("path")
+                            val rName = obj.getString("name")
+                            val rSize = obj.optLong("size_bytes", 0L)
+                            downloadUbuntuFileSync(rPath, rName, rSize)
+                            // Acknowledge receipt so Ubuntu clears it from the queue
+                            val ack = URL("$base/api/outgoing/ack").openConnection() as HttpURLConnection
+                            ack.requestMethod = "POST"
+                            ack.doOutput = true
+                            ack.setRequestProperty("Content-Type", "application/json")
+                            ack.setRequestProperty("X-FastFS-Device", devId)
+                            ack.setRequestProperty("X-FastFS-Secret", sec)
+                            ack.outputStream.use { it.write("""{"id":$id}""".toByteArray()) }
+                            ack.responseCode
+                            ack.disconnect()
+                        }
+                    }
+                } else {
+                    conn.disconnect()
+                }
+            } catch (_: Exception) {
+                // Silent retry on next poll
+            } finally {
+                pollingBusy.set(false)
+            }
+        }, 2, 2, TimeUnit.SECONDS)
+    }
+
+    private fun downloadUbuntuFileSync(remotePath: String, fileName: String, knownSize: Long): Map<String, Any> {
+        val base = fastBaseUrl ?: throw IllegalStateException("Turbo Wi-Fi required")
+        val devId = fastDeviceId ?: throw IllegalStateException("Not paired")
+        val sec = fastSecret ?: throw IllegalStateException("Not paired")
+        val category = categorizeFilename(fileName)
+
+        val startNs = System.nanoTime()
+        val enc = URLEncoder.encode(remotePath, "UTF-8")
+        val conn = URL("$base/api/fs/download?path=$enc").openConnection() as HttpURLConnection
+        conn.requestMethod = "GET"
+        conn.connectTimeout = 4000
+        conn.readTimeout = 180000
+        conn.setRequestProperty("X-FastFS-Device", devId)
+        conn.setRequestProperty("X-FastFS-Secret", sec)
+        val code = conn.responseCode
+        if (code != 200) {
+            conn.disconnect()
+            throw IllegalStateException("Ubuntu HTTP $code")
+        }
+
+        val totalSize = if (conn.contentLengthLong > 0) conn.contentLengthLong else knownSize
+        var totalBytes = 0L
+        var lastEmitMs = 0L
+        val buf = ByteArray(256 * 1024)
+
+        val writeStream: (java.io.OutputStream) -> Unit = { out ->
+            conn.inputStream.use { inp ->
+                while (true) {
+                    val n = inp.read(buf)
+                    if (n <= 0) break
+                    out.write(buf, 0, n)
+                    totalBytes += n
+                    val nowMs = System.currentTimeMillis()
+                    if (nowMs - lastEmitMs >= 80) {
+                        lastEmitMs = nowMs
+                        val secEl = ((System.nanoTime() - startNs) / 1e9).coerceAtLeast(0.001)
+                        val speed = (totalBytes / (1024.0 * 1024.0)) / secEl
+                        emitProgress("download", fileName, totalBytes, totalSize, speed, false, category)
+                    }
+                }
+                out.flush()
+            }
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/FastFS/$category")
+            }
+            val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: throw IllegalStateException("Could not create Download entry")
+            contentResolver.openOutputStream(uri)?.use(writeStream)
+        } else {
+            val dir = java.io.File(
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                "FastFS/$category"
+            )
+            dir.mkdirs()
+            java.io.File(dir, fileName).outputStream().use(writeStream)
+        }
+        conn.disconnect()
+
+        val elapsedSec = ((System.nanoTime() - startNs) / 1e9).coerceAtLeast(0.001)
+        val mbPerSec = (totalBytes / (1024.0 * 1024.0)) / elapsedSec
+        emitProgress("download", fileName, totalBytes, totalBytes, mbPerSec, true, category)
+        return mapOf("bytes" to totalBytes, "mbPerSec" to mbPerSec, "category" to category)
+    }
+
     private fun streamUploadUris(uris: List<Uri>): Map<String, Any> {
         val startNs = System.nanoTime()
-        var totalBytes = 0L
+        var grandTotalBytes = 0L
         var sentCount = 0
         var mode = "bluetooth"
 
@@ -151,18 +374,22 @@ class MainActivity : FlutterActivity() {
         if (useWifi) {
             mode = "wifi"
             for (uri in uris) {
-                val name = resolveFileName(uri)
+                val (name, knownSize) = resolveFileMeta(uri)
+                val category = categorizeFilename(name)
                 val encName = URLEncoder.encode(name, "UTF-8")
                 val conn = URL("$base/api/upload-raw?name=$encName").openConnection() as HttpURLConnection
                 conn.requestMethod = "PUT"
                 conn.doOutput = true
                 conn.connectTimeout = 4000
-                conn.readTimeout = 120000
+                conn.readTimeout = 180000
                 conn.setChunkedStreamingMode(256 * 1024)
                 conn.setRequestProperty("X-FastFS-Device", devId!!)
                 conn.setRequestProperty("X-FastFS-Secret", secret!!)
                 conn.setRequestProperty("Content-Type", "application/octet-stream")
 
+                val fileStartNs = System.nanoTime()
+                var fileBytes = 0L
+                var lastEmitMs = 0L
                 contentResolver.openInputStream(uri)?.use { input ->
                     conn.outputStream.use { out ->
                         val buf = ByteArray(256 * 1024)
@@ -170,7 +397,15 @@ class MainActivity : FlutterActivity() {
                             val n = input.read(buf)
                             if (n <= 0) break
                             out.write(buf, 0, n)
-                            totalBytes += n
+                            fileBytes += n
+                            grandTotalBytes += n
+                            val nowMs = System.currentTimeMillis()
+                            if (nowMs - lastEmitMs >= 80) {
+                                lastEmitMs = nowMs
+                                val secEl = ((System.nanoTime() - fileStartNs) / 1e9).coerceAtLeast(0.001)
+                                val speed = (fileBytes / (1024.0 * 1024.0)) / secEl
+                                emitProgress("upload", name, fileBytes, knownSize, speed, false, category)
+                            }
                         }
                         out.flush()
                     }
@@ -178,17 +413,20 @@ class MainActivity : FlutterActivity() {
                 val code = conn.responseCode
                 conn.disconnect()
                 if (code != 200) throw IllegalStateException("Ubuntu HTTP $code on $name")
+                val fileSec = ((System.nanoTime() - fileStartNs) / 1e9).coerceAtLeast(0.001)
+                emitProgress("upload", name, fileBytes, fileBytes, (fileBytes / (1024.0 * 1024.0)) / fileSec, true, category)
                 sentCount++
             }
         } else {
-            // Offline Bluetooth fallback
             val w = btWriter ?: throw IllegalStateException("Not connected to Ubuntu")
             val r = btReader ?: throw IllegalStateException("Not connected to Ubuntu")
             for (uri in uris) {
-                val name = resolveFileName(uri)
+                val (name, _) = resolveFileMeta(uri)
+                val category = categorizeFilename(name)
                 val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() }
                     ?: throw IllegalStateException("Cannot read $name")
-                totalBytes += bytes.size
+                grandTotalBytes += bytes.size
+                emitProgress("upload", name, bytes.size.toLong() / 2, bytes.size.toLong(), 0.2, false, category)
                 val obj = JSONObject()
                 obj.put("bt_op", "send_file")
                 obj.put("file_name", name)
@@ -198,15 +436,16 @@ class MainActivity : FlutterActivity() {
                     w.flush()
                     r.readLine()
                 }
+                emitProgress("upload", name, bytes.size.toLong(), bytes.size.toLong(), 0.2, true, category)
                 sentCount++
             }
         }
 
         val elapsedSec = ((System.nanoTime() - startNs) / 1e9).coerceAtLeast(0.001)
-        val mbPerSec = (totalBytes / (1024.0 * 1024.0)) / elapsedSec
+        val mbPerSec = (grandTotalBytes / (1024.0 * 1024.0)) / elapsedSec
         return mapOf(
             "count" to sentCount,
-            "bytes" to totalBytes,
+            "bytes" to grandTotalBytes,
             "mbPerSec" to mbPerSec,
             "mode" to mode
         )
@@ -226,9 +465,7 @@ class MainActivity : FlutterActivity() {
             val uris = mutableListOf<Uri>()
             val clip = data.clipData
             if (clip != null) {
-                for (i in 0 until clip.itemCount) {
-                    uris.add(clip.getItemAt(i).uri)
-                }
+                for (i in 0 until clip.itemCount) uris.add(clip.getItemAt(i).uri)
             } else if (data.data != null) {
                 uris.add(data.data!!)
             }
@@ -251,6 +488,16 @@ class MainActivity : FlutterActivity() {
         super.configureFlutterEngine(flutterEngine)
         val prefs = getSharedPreferences("fastfs_prefs", MODE_PRIVATE)
 
+        EventChannel(flutterEngine.dartExecutor.binaryMessenger, progressChannelName)
+            .setStreamHandler(object : EventChannel.StreamHandler {
+                override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
+                    progressSink = events
+                }
+                override fun onCancel(arguments: Any?) {
+                    progressSink = null
+                }
+            })
+
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, channelName)
             .setMethodCallHandler { call, result ->
                 when (call.method) {
@@ -265,8 +512,8 @@ class MainActivity : FlutterActivity() {
                     }
                     "listPairedDevices" -> {
                         if (!hasBtPermission()) {
-                            requestBtPermission()
-                            result.error("NO_PERMISSION", "Grant Bluetooth permission and tap Refresh.", null)
+                            requestRuntimePermissions()
+                            result.error("NO_PERMISSION", "Grant Bluetooth & Notification permissions.", null)
                             return@setMethodCallHandler
                         }
                         val adapter = getAdapter()
@@ -287,7 +534,7 @@ class MainActivity : FlutterActivity() {
                             return@setMethodCallHandler
                         }
                         if (!hasBtPermission()) {
-                            requestBtPermission()
+                            requestRuntimePermissions()
                             result.error("NO_PERMISSION", "Bluetooth permission required", null)
                             return@setMethodCallHandler
                         }
@@ -300,8 +547,6 @@ class MainActivity : FlutterActivity() {
 
                                 var connected: BluetoothSocket? = null
                                 var lastErr: Exception? = null
-
-                                // 1. Direct RFCOMM channel 22 first (instant — no SDP delay!)
                                 try {
                                     val m = device.javaClass.getMethod("createRfcommSocket", Int::class.javaPrimitiveType)
                                     val s = m.invoke(device, 22) as BluetoothSocket
@@ -310,8 +555,6 @@ class MainActivity : FlutterActivity() {
                                 } catch (e: Exception) {
                                     lastErr = e
                                 }
-
-                                // 2. Standard SDP UUID fallback
                                 if (connected == null) {
                                     try {
                                         val s = device.createRfcommSocketToServiceRecord(serviceUuid)
@@ -331,7 +574,6 @@ class MainActivity : FlutterActivity() {
 
                                 prefs.edit().putString("last_bt_addr", address).putString("last_bt_name", devName).apply()
 
-                                // Instant Continuity Handshake over Bluetooth -> auto-upgrade to Turbo Wi-Fi if reachable!
                                 fastWifiReady = false
                                 synchronized(this) {
                                     w.write("""{"bt_op":"handshake"}""" + "\n")
@@ -349,6 +591,9 @@ class MainActivity : FlutterActivity() {
                                             fastWifiReady = probeWifiFastPath(url)
                                         }
                                     }
+                                }
+                                if (fastWifiReady) {
+                                    startOutgoingPollLoop()
                                 }
 
                                 runOnUiThread {
@@ -369,7 +614,6 @@ class MainActivity : FlutterActivity() {
                         val jsonLine = call.argument<String>("json") ?: ""
                         ioExec.execute {
                             try {
-                                // Fast path: if Wi-Fi is up and this is an event, post over <2ms HTTP!
                                 val parsed = JSONObject(jsonLine)
                                 val op = parsed.optString("bt_op", "")
                                 if (fastWifiReady && fastBaseUrl != null && fastDeviceId != null && fastSecret != null) {
@@ -407,7 +651,6 @@ class MainActivity : FlutterActivity() {
                                     }
                                 }
 
-                                // Instant Bluetooth RFCOMM fallback
                                 val w = btWriter ?: throw IllegalStateException("Not connected")
                                 val r = btReader ?: throw IllegalStateException("Not connected")
                                 val reply = synchronized(this) {
@@ -432,7 +675,7 @@ class MainActivity : FlutterActivity() {
                         startActivityForResult(intent, pickFilesReqCode)
                     }
                     "getPendingShare" -> {
-                        val names = pendingSharedUris.map { resolveFileName(it) }
+                        val names = pendingSharedUris.map { resolveFileMeta(it).first }
                         result.success(
                             mapOf(
                                 "text" to pendingSharedText,
@@ -465,7 +708,7 @@ class MainActivity : FlutterActivity() {
                                 val devId = fastDeviceId
                                 val sec = fastSecret
                                 if (!fastWifiReady || base == null || devId == null || sec == null) {
-                                    throw IllegalStateException("Turbo Wi-Fi required to browse Ubuntu folders (allow port 45896/tcp on Ubuntu UFW).")
+                                    throw IllegalStateException("Turbo Wi-Fi required to browse Ubuntu folders.")
                                 }
                                 val enc = URLEncoder.encode(path, "UTF-8")
                                 val conn = URL("$base/api/fs/list?path=$enc").openConnection() as HttpURLConnection
@@ -492,70 +735,8 @@ class MainActivity : FlutterActivity() {
                         val fileName = call.argument<String>("name") ?: "download.bin"
                         ioExec.execute {
                             try {
-                                val base = fastBaseUrl
-                                val devId = fastDeviceId
-                                val sec = fastSecret
-                                if (!fastWifiReady || base == null || devId == null || sec == null) {
-                                    throw IllegalStateException("Turbo Wi-Fi required for file downloads")
-                                }
-                                val startNs = System.nanoTime()
-                                val enc = URLEncoder.encode(remotePath, "UTF-8")
-                                val conn = URL("$base/api/fs/download?path=$enc").openConnection() as HttpURLConnection
-                                conn.requestMethod = "GET"
-                                conn.connectTimeout = 4000
-                                conn.readTimeout = 120000
-                                conn.setRequestProperty("X-FastFS-Device", devId)
-                                conn.setRequestProperty("X-FastFS-Secret", sec)
-                                if (conn.responseCode != 200) {
-                                    val code = conn.responseCode
-                                    conn.disconnect()
-                                    throw IllegalStateException("Ubuntu HTTP $code")
-                                }
-
-                                var totalBytes = 0L
-                                val buf = ByteArray(256 * 1024)
-                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                                    val values = ContentValues().apply {
-                                        put(MediaStore.Downloads.DISPLAY_NAME, fileName)
-                                        put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/FastFS")
-                                    }
-                                    val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                                        ?: throw IllegalStateException("Could not create Download entry")
-                                    contentResolver.openOutputStream(uri)?.use { out ->
-                                        conn.inputStream.use { inp ->
-                                            while (true) {
-                                                val n = inp.read(buf)
-                                                if (n <= 0) break
-                                                out.write(buf, 0, n)
-                                                totalBytes += n
-                                            }
-                                            out.flush()
-                                        }
-                                    }
-                                } else {
-                                    val dir = java.io.File(
-                                        Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
-                                        "FastFS"
-                                    )
-                                    dir.mkdirs()
-                                    java.io.File(dir, fileName).outputStream().use { out ->
-                                        conn.inputStream.use { inp ->
-                                            while (true) {
-                                                val n = inp.read(buf)
-                                                if (n <= 0) break
-                                                out.write(buf, 0, n)
-                                                totalBytes += n
-                                            }
-                                            out.flush()
-                                        }
-                                    }
-                                }
-                                conn.disconnect()
-                                val elapsedSec = ((System.nanoTime() - startNs) / 1e9).coerceAtLeast(0.001)
-                                val mbPerSec = (totalBytes / (1024.0 * 1024.0)) / elapsedSec
-                                runOnUiThread {
-                                    result.success(mapOf("bytes" to totalBytes, "mbPerSec" to mbPerSec))
-                                }
+                                val res = downloadUbuntuFileSync(remotePath, fileName, 0L)
+                                runOnUiThread { result.success(res) }
                             } catch (e: Exception) {
                                 runOnUiThread { result.error("FS_DL", e.message ?: "Download failed", null) }
                             }
@@ -567,6 +748,7 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        pollTask?.cancel(true)
         try { btSocket?.close() } catch (_: Exception) {}
         super.onDestroy()
     }

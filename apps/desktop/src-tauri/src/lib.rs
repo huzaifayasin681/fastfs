@@ -241,6 +241,8 @@ pub fn run() {
             commands::ring_pixel_device,
             commands::create_pixel_pairing_qr,
             commands::get_ecosystem_health,
+            commands::send_files_to_pixel,
+            commands::organize_folder_by_type,
         ])
         .run(tauri::generate_context!())
         .expect("error while running FastFS desktop application");

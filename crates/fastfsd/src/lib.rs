@@ -45,6 +45,37 @@ pub fn default_trust_store_path() -> PathBuf {
         .join("paired_devices.json")
 }
 
+/// Maps a filename to its clean auto-organized category subfolder (`Images`, `Videos`, `Audio`, `Documents`, `Archives`, `Other`).
+#[must_use]
+pub fn categorize_filename(file_name: &str) -> &'static str {
+    let ext = PathBuf::from(file_name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_lowercase)
+        .unwrap_or_default();
+    match ext.as_str() {
+        "jpg" | "jpeg" | "png" | "webp" | "gif" | "heic" | "heif" | "svg" | "bmp" | "avif"
+        | "ico" | "tif" | "tiff" => "Images",
+        "mp4" | "mkv" | "mov" | "webm" | "avi" | "m4v" | "3gp" => "Videos",
+        "mp3" | "wav" | "flac" | "ogg" | "m4a" | "aac" | "opus" => "Audio",
+        "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "txt" | "md" | "csv" | "rtf"
+        | "odt" | "epub" => "Documents",
+        "zip" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "7z" | "rar" | "zst" | "deb" | "apk"
+        | "iso" => "Archives",
+        _ => "Other",
+    }
+}
+
+/// Queued file pushed from Ubuntu FastFS Desktop for Pixel 9 to download automatically.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OutgoingPixelItem {
+    pub id: u64,
+    pub path: String,
+    pub name: String,
+    pub category: String,
+    pub size_bytes: u64,
+}
+
 /// Live status payload returned by `GET /health`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DaemonHealth {
@@ -65,6 +96,8 @@ struct HubState {
     paired_devices: RwLock<Vec<PairedDevice>>,
     bt_connected: Arc<std::sync::atomic::AtomicBool>,
     latest_telemetry: RwLock<Option<DeviceTelemetry>>,
+    outgoing_queue: RwLock<Vec<OutgoingPixelItem>>,
+    next_outgoing_id: std::sync::atomic::AtomicU64,
 }
 
 /// Running handle for the Ecosystem Continuity Hub HTTP server.
@@ -434,10 +467,12 @@ async fn handle_upload_raw(
 
     let raw_name = q.name.unwrap_or_else(|| "pixel_upload.bin".to_string());
     let clean_name = core_net::sanitize_upload_filename(&raw_name);
+    let category = categorize_filename(&clean_name);
     let save_dir = dirs::download_dir()
         .or_else(dirs::home_dir)
         .unwrap_or_else(|| PathBuf::from("/tmp"))
-        .join("FastFS");
+        .join("FastFS")
+        .join(category);
     let _ = std::fs::create_dir_all(&save_dir);
     let mut target = save_dir.join(&clean_name);
     if target.exists() {
@@ -472,9 +507,9 @@ async fn handle_upload_raw(
         .unwrap_or(&clean_name)
         .to_string();
     ubuntu::send_desktop_notification(
-        "Received from Pixel 9",
+        &format!("Received from Pixel 9 ({category})"),
         &format!(
-            "Saved {saved_name} ({:.1} MB)",
+            "Saved {saved_name} ({:.1} MB) → FastFS/{category}",
             total as f64 / (1024.0 * 1024.0)
         ),
     );
@@ -482,9 +517,97 @@ async fn handle_upload_raw(
     Json(serde_json::json!({
         "ok": true,
         "file_name": saved_name,
+        "category": category,
         "bytes": total
     }))
     .into_response()
+}
+
+#[derive(Deserialize)]
+struct PushToPixelPayload {
+    paths: Vec<String>,
+}
+
+/// Localhost-only endpoint used by FastFS Desktop to push selected Ubuntu files to Pixel 9.
+async fn handle_push_to_pixel(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    Json(payload): Json<PushToPixelPayload>,
+) -> Response {
+    let host_hdr = headers
+        .get("host")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    if !(host_hdr.starts_with("127.0.0.1") || host_hdr.starts_with("localhost")) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+
+    let mut queued = Vec::new();
+    for raw in payload.paths {
+        let p = PathBuf::from(&raw);
+        let Ok(meta) = std::fs::metadata(&p) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let name = p
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("file.bin")
+            .to_string();
+        let id = state
+            .next_outgoing_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        let item = OutgoingPixelItem {
+            id,
+            path: raw,
+            category: categorize_filename(&name).to_string(),
+            name,
+            size_bytes: meta.len(),
+        };
+        queued.push(item);
+    }
+
+    if let Ok(mut guard) = state.outgoing_queue.write() {
+        guard.extend(queued.iter().cloned());
+    }
+
+    Json(serde_json::json!({ "ok": true, "queued": queued.len(), "items": queued })).into_response()
+}
+
+/// Polled by Pixel 9 app to automatically receive files pushed from Ubuntu FastFS Desktop.
+async fn handle_get_outgoing(State(state): State<Arc<HubState>>, headers: HeaderMap) -> Response {
+    if !verify_secret_headers(&state, &headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let items = state
+        .outgoing_queue
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    Json(serde_json::json!({ "items": items })).into_response()
+}
+
+#[derive(Deserialize)]
+struct AckOutgoingPayload {
+    id: u64,
+}
+
+/// Removes a downloaded item from the outgoing queue once Pixel 9 finishes saving it.
+async fn handle_ack_outgoing(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    Json(payload): Json<AckOutgoingPayload>,
+) -> Response {
+    if !verify_secret_headers(&state, &headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if let Ok(mut guard) = state.outgoing_queue.write() {
+        guard.retain(|item| item.id != payload.id);
+    }
+    StatusCode::OK.into_response()
 }
 
 #[derive(Deserialize)]
@@ -610,6 +733,8 @@ pub async fn start_ecosystem_hub(
         paired_devices: RwLock::new(paired),
         bt_connected: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         latest_telemetry: RwLock::new(None),
+        outgoing_queue: RwLock::new(Vec::new()),
+        next_outgoing_id: std::sync::atomic::AtomicU64::new(0),
     });
 
     let router = Router::new()
@@ -621,6 +746,9 @@ pub async fn start_ecosystem_hub(
         .route("/api/upload-raw", put(handle_upload_raw))
         .route("/api/fs/list", get(handle_fs_list))
         .route("/api/fs/download", get(handle_fs_download))
+        .route("/api/push-to-pixel", post(handle_push_to_pixel))
+        .route("/api/outgoing", get(handle_get_outgoing))
+        .route("/api/outgoing/ack", post(handle_ack_outgoing))
         .layer(DefaultBodyLimit::disable())
         .with_state(Arc::clone(&state));
 

@@ -1740,6 +1740,80 @@ pub async fn ring_pixel_device(serial: String) -> Result<(), String> {
         .map_err(|e| format!("ring_pixel_device panicked: {e}"))?
 }
 
+/// Pushes selected Ubuntu files to `fastfsd` outgoing queue so connected Pixel 9 downloads them automatically.
+#[tauri::command]
+pub async fn send_files_to_pixel(paths: Vec<String>) -> Result<usize, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        use std::io::{Read as _, Write as _};
+        let body = serde_json::json!({ "paths": paths }).to_string();
+        let mut stream = std::net::TcpStream::connect_timeout(
+            &std::net::SocketAddr::from(([127, 0, 0, 1], core_net::DEFAULT_ECOSYSTEM_PORT)),
+            Duration::from_millis(300),
+        )
+        .map_err(|e| format!("fastfsd daemon not reachable: {e}"))?;
+        let req = format!(
+            "POST /api/push-to-pixel HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            core_net::DEFAULT_ECOSYSTEM_PORT,
+            body.len(),
+            body
+        );
+        stream
+            .write_all(req.as_bytes())
+            .map_err(|e| format!("send_files_to_pixel write failed: {e}"))?;
+        let mut resp = String::new();
+        stream
+            .read_to_string(&mut resp)
+            .map_err(|e| format!("send_files_to_pixel read failed: {e}"))?;
+        let (_, json_part) = resp
+            .split_once("\r\n\r\n")
+            .ok_or_else(|| "invalid response from fastfsd".to_string())?;
+        let val: serde_json::Value =
+            serde_json::from_str(json_part.trim()).map_err(|e| e.to_string())?;
+        Ok(val["queued"].as_u64().unwrap_or(0) as usize)
+    })
+    .await
+    .map_err(|e| format!("send_files_to_pixel panicked: {e}"))?
+}
+
+/// Atomically organizes immediate files in `dir_path` into `Images/`, `Videos/`, `Audio/`, `Documents/`, `Archives/`, `Other/`.
+#[tauri::command]
+pub async fn organize_folder_by_type(dir_path: String) -> Result<usize, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let dir = PathBuf::from(&dir_path);
+        if !dir.is_dir() {
+            return Err("target is not a directory".to_string());
+        }
+        let entries = fs::read_dir(&dir).map_err(|e| format!("read_dir failed: {e}"))?;
+        let mut moved = 0usize;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                continue;
+            }
+            let category = fastfsd::categorize_filename(&name);
+            let cat_dir = dir.join(category);
+            fs::create_dir_all(&cat_dir).map_err(|e| format!("mkdir failed: {e}"))?;
+            let mut dst = cat_dir.join(&name);
+            if dst.exists() {
+                dst = deduplicate_path(&dst);
+            }
+            if fs::rename(&path, &dst).is_ok() {
+                moved += 1;
+            }
+        }
+        Ok(moved)
+    })
+    .await
+    .map_err(|e| format!("organize_folder_by_type panicked: {e}"))?
+}
+
 /// Queries the running `fastfsd` background daemon health & paired Pixel 9 status (<1 ms local check).
 #[tauri::command]
 pub fn get_ecosystem_health() -> Option<fastfsd::DaemonHealth> {

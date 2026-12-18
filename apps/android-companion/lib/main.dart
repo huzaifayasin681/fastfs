@@ -55,6 +55,7 @@ class FastFsHomeShell extends StatefulWidget {
 
 class _FastFsHomeShellState extends State<FastFsHomeShell> {
   static const _bt = MethodChannel('com.burujan.fastfs/bluetooth');
+  static const _progressEv = EventChannel('com.burujan.fastfs/progress');
 
   int _tabIndex = 0;
   final _clipCtrl = TextEditingController();
@@ -66,6 +67,7 @@ class _FastFsHomeShellState extends State<FastFsHomeShell> {
   List<String> _pendingFiles = [];
   String _status = 'Connecting to Ubuntu...';
   bool _busy = false;
+  Map<String, dynamic>? _activeTransfer;
 
   // Ubuntu File Explorer state (Tab 2)
   String _ubuntuHome = '';
@@ -77,6 +79,19 @@ class _FastFsHomeShellState extends State<FastFsHomeShell> {
   @override
   void initState() {
     super.initState();
+    _progressEv.receiveBroadcastStream().listen((ev) {
+      if (!mounted || ev is! Map) return;
+      final map = Map<String, dynamic>.from(ev);
+      setState(() {
+        _activeTransfer = map;
+        if (map['done'] == true) {
+          final dir = map['direction'] == 'upload' ? 'Sent' : 'Received';
+          final cat = map['category'] ?? 'Other';
+          final spd = (map['mbPerSec'] as num?)?.toStringAsFixed(1) ?? '0.0';
+          _status = '$dir ${map['fileName']} → FastFS/$cat ($spd MB/s)';
+        }
+      });
+    }, onError: (_) {});
     _bootstrap();
   }
 
@@ -935,12 +950,71 @@ class _FastFsHomeShellState extends State<FastFsHomeShell> {
           ),
         ],
       ),
-      body: IndexedStack(
-        index: _tabIndex,
+      body: Column(
         children: [
-          _buildHomeTab(),
-          _buildFilesTab(),
-          _buildContinuityTab(),
+          if (_activeTransfer != null && _activeTransfer!['done'] != true)
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.fromLTRB(16, 10, 16, 10),
+              decoration: const BoxDecoration(
+                color: _kSurfaceHi,
+                border: Border(bottom: BorderSide(color: _kBorder)),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      Expanded(
+                        child: Text(
+                          '${_activeTransfer!['direction'] == 'upload' ? 'Sending' : 'Receiving'} ${_activeTransfer!['fileName']}',
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                            color: _kTextPrimary,
+                          ),
+                        ),
+                      ),
+                      Text(
+                        '${_activeTransfer!['percent']}% • ${(_activeTransfer!['mbPerSec'] as num?)?.toStringAsFixed(1) ?? '0.0'} MB/s',
+                        style: const TextStyle(
+                          fontSize: 11,
+                          fontFamily: 'monospace',
+                          color: _kGreen,
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(4),
+                    child: LinearProgressIndicator(
+                      value: ((_activeTransfer!['percent'] as num?)?.toDouble() ?? 0) / 100.0,
+                      backgroundColor: _kCanvas,
+                      color: _kAccent,
+                      minHeight: 5,
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    '${_fmtBytes((_activeTransfer!['bytesDone'] as num?)?.toInt() ?? 0)} / ${_fmtBytes((_activeTransfer!['totalBytes'] as num?)?.toInt() ?? 0)} → FastFS/${_activeTransfer!['category'] ?? 'Other'}',
+                    style: const TextStyle(fontSize: 10, color: _kTextMuted),
+                  ),
+                ],
+              ),
+            ),
+          Expanded(
+            child: IndexedStack(
+              index: _tabIndex,
+              children: [
+                _buildHomeTab(),
+                _buildFilesTab(),
+                _buildContinuityTab(),
+              ],
+            ),
+          ),
         ],
       ),
       bottomNavigationBar: NavigationBar(
