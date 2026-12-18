@@ -259,7 +259,10 @@ fn handle_bt_line(line: &str, save_dir: &PathBuf) -> BtResponse {
 
 /// Spawns the BlueZ Bluetooth RFCOMM Continuity listener in the background.
 /// Non-fatal if the machine has no Bluetooth hardware.
-pub async fn start_bluetooth_server(save_dir: PathBuf) -> anyhow::Result<()> {
+pub async fn start_bluetooth_server(
+    save_dir: PathBuf,
+    bt_connected: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> anyhow::Result<()> {
     let session = bluer::Session::new().await?;
     let profile = Profile {
         uuid: FASTFS_BT_UUID,
@@ -284,6 +287,8 @@ pub async fn start_bluetooth_server(save_dir: PathBuf) -> anyhow::Result<()> {
             match req.accept() {
                 Ok(stream) => {
                     let dir = save_dir.clone();
+                    let bt_flag = std::sync::Arc::clone(&bt_connected);
+                    bt_flag.store(true, std::sync::atomic::Ordering::Relaxed);
                     tokio::spawn(async move {
                         let (reader, mut writer) = tokio::io::split(stream);
                         let mut lines = BufReader::new(reader).lines();
@@ -315,6 +320,7 @@ pub async fn start_bluetooth_server(save_dir: PathBuf) -> anyhow::Result<()> {
                                 let _ = writer.flush().await;
                             }
                         }
+                        bt_flag.store(false, std::sync::atomic::Ordering::Relaxed);
                         info!(device = %addr, "Bluetooth RFCOMM session closed");
                     });
                 }

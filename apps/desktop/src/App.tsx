@@ -430,11 +430,12 @@ export default function App() {
     void invoke("save_user_config", { config: cfg }).catch(() => {});
   }, [bookmarks, includeHidden, sortAsc, sortBy, viewMode]);
 
-  // Lightweight 5s poll of local fastfsd daemon health (<0.5ms loopback) to show live Pixel 9 status in sidebar.
+  // Lightweight 3s poll of local fastfsd daemon health (<0.5ms loopback) to show live Pixel 9 status in sidebar.
   useEffect(() => {
     const poll = () => {
       void invoke<{
         paired_count: number;
+        bt_connected: boolean;
         latest_telemetry: { last_updated_unix_secs: number } | null;
       } | null>("get_ecosystem_health")
         .then((h) => {
@@ -443,12 +444,12 @@ export default function App() {
           const now = Math.floor(Date.now() / 1000);
           const recent =
             h.latest_telemetry !== null && now - h.latest_telemetry.last_updated_unix_secs < 120;
-          setPixelOnline(recent);
+          setPixelOnline(Boolean(h.bt_connected || recent));
         })
         .catch(() => {});
     };
     poll();
-    const id = setInterval(poll, 5000);
+    const id = setInterval(poll, 3000);
     return () => clearInterval(id);
   }, []);
 

@@ -53,6 +53,7 @@ pub struct DaemonHealth {
     pub host_ip: String,
     pub ecosystem_port: u16,
     pub paired_count: usize,
+    pub bt_connected: bool,
     pub latest_telemetry: Option<DeviceTelemetry>,
 }
 
@@ -62,6 +63,7 @@ struct HubState {
     ecosystem_port: u16,
     trust_store_path: PathBuf,
     paired_devices: RwLock<Vec<PairedDevice>>,
+    bt_connected: Arc<std::sync::atomic::AtomicBool>,
     latest_telemetry: RwLock<Option<DeviceTelemetry>>,
 }
 
@@ -97,6 +99,10 @@ impl EcosystemHubHandle {
         Ok(bundle)
     }
 
+    pub fn bt_connected_flag(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        Arc::clone(&self.state.bt_connected)
+    }
+
     pub fn shutdown(&self) {
         self.shutdown_notify.notify_waiters();
     }
@@ -116,6 +122,9 @@ struct PairQuery {
 
 async fn handle_health(State(state): State<Arc<HubState>>) -> Json<DaemonHealth> {
     let paired_count = state.paired_devices.read().map(|g| g.len()).unwrap_or(0);
+    let bt_connected = state
+        .bt_connected
+        .load(std::sync::atomic::Ordering::Relaxed);
     let latest_telemetry = state.latest_telemetry.read().ok().and_then(|g| g.clone());
     Json(DaemonHealth {
         status: "ok".to_string(),
@@ -123,6 +132,7 @@ async fn handle_health(State(state): State<Arc<HubState>>) -> Json<DaemonHealth>
         host_ip: state.host_ip.clone(),
         ecosystem_port: state.ecosystem_port,
         paired_count,
+        bt_connected,
         latest_telemetry,
     })
 }
@@ -598,6 +608,7 @@ pub async fn start_ecosystem_hub(
         ecosystem_port: actual_port,
         trust_store_path,
         paired_devices: RwLock::new(paired),
+        bt_connected: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         latest_telemetry: RwLock::new(None),
     });
 

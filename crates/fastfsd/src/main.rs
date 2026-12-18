@@ -50,7 +50,9 @@ async fn main() -> anyhow::Result<()> {
     let mut discovery = start_discovery(DiscoveryConfig::new(quic_port))?;
 
     // 4. Register native Linux BlueZ Bluetooth RFCOMM Continuity server (zero Wi-Fi, zero cable!)
-    if let Err(e) = fastfsd::bluetooth::start_bluetooth_server(save_dir.clone()).await {
+    if let Err(e) =
+        fastfsd::bluetooth::start_bluetooth_server(save_dir.clone(), hub.bt_connected_flag()).await
+    {
         tracing::warn!("Bluetooth RFCOMM server unavailable: {e}");
     }
 

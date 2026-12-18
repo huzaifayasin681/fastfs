@@ -36,6 +36,8 @@ export default function PixelHubModal({
 }: PixelHubModalProps) {
   const [devices, setDevices] = useState<AndroidDeviceInfo[]>([]);
   const [selectedSerial, setSelectedSerial] = useState<string>("");
+  const [wirelessOnline, setWirelessOnline] = useState<boolean>(false);
+  const [daemonHostIp, setDaemonHostIp] = useState<string>("");
   const [tab, setTab] = useState<"controls" | "files" | "pair" | "logcat">("controls");
   const [loading, setLoading] = useState(true);
   const [busyMsg, setBusyMsg] = useState<string | null>(null);
@@ -50,10 +52,25 @@ export default function PixelHubModal({
     setLoading(true);
     setError(null);
     try {
-      const list = await invoke<AndroidDeviceInfo[]>("get_android_devices");
+      const [list, health] = await Promise.all([
+        invoke<AndroidDeviceInfo[]>("get_android_devices").catch(() => [] as AndroidDeviceInfo[]),
+        invoke<{
+          host_ip: string;
+          bt_connected: boolean;
+          latest_telemetry: { last_updated_unix_secs: number } | null;
+        } | null>("get_ecosystem_health").catch(() => null),
+      ]);
       setDevices(list);
       if (list.length > 0 && !list.some((d) => d.serial === selectedSerial)) {
         setSelectedSerial(list[0].serial);
+      }
+      if (health) {
+        setDaemonHostIp(health.host_ip);
+        const now = Math.floor(Date.now() / 1000);
+        const recent =
+          health.latest_telemetry !== null &&
+          now - health.latest_telemetry.last_updated_unix_secs < 120;
+        setWirelessOnline(Boolean(health.bt_connected || recent));
       }
     } catch (err) {
       setError(String(err));
@@ -218,19 +235,45 @@ export default function PixelHubModal({
         <div className="flex-1 overflow-y-auto p-4 bg-[#181818] space-y-4">
           {tab === "controls" && (
             <>
+              {wirelessOnline && (
+                <div className="rounded-lg bg-emerald-500/10 border border-emerald-500/30 p-3.5 flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-2.5">
+                    <Smartphone className="w-4 h-4 text-emerald-400 shrink-0" />
+                    <div>
+                      <div className="text-xs font-semibold text-emerald-300">
+                        Pixel 9 Connected Wirelessly (Bluetooth + Turbo Wi-Fi)
+                      </div>
+                      <div className="text-[11px] text-neutral-400">
+                        Continuity Hub active on {daemonHostIp || "LAN"}:45896 — Universal
+                        Clipboard, Remote, Ubuntu File Browser &amp; Raw File Streaming ready.
+                      </div>
+                    </div>
+                  </div>
+                  <span className="px-2 py-0.5 rounded bg-emerald-500/20 text-[10px] font-mono text-emerald-300 shrink-0">
+                    ONLINE
+                  </span>
+                </div>
+              )}
+
               {devices.length === 0 ? (
+                wirelessOnline ? (
+                  <div className="rounded-lg bg-[#222224] border border-[#333336] p-4 text-xs text-neutral-400">
+                    Wireless Continuity is active with no cable required. (Plug in USB-C or enable
+                    Wireless ADB only if you also want <strong className="text-neutral-200">scrcpy</strong>{" "}
+                    Screen Mirroring or <strong className="text-neutral-200">Logcat</strong>.)
+                  </div>
+                ) : (
                 <div className="rounded-lg bg-[#222224] border border-[#333336] p-5 text-center space-y-2">
                   <Smartphone className="w-8 h-8 text-neutral-500 mx-auto" />
                   <div className="text-sm font-medium text-neutral-200">
                     No Pixel / Android device detected via ADB
                   </div>
                   <p className="text-xs text-neutral-400 max-w-md mx-auto">
-                    Connect your Pixel 9 via USB-C with USB Debugging enabled (then click{" "}
-                    <strong>Enable Wireless ADB</strong> to unplug), or click{" "}
-                    <strong>Pair Continuity QR</strong> above to sync clipboard, media &amp; links
-                    over Wi-Fi with zero cable.
+                    Open the <strong>FastFS</strong> app on your Pixel 9 to auto-connect wirelessly
+                    over Bluetooth + Turbo Wi-Fi, or connect USB-C for Screen Mirroring &amp; ADB.
                   </p>
                 </div>
+                )
               ) : (
                 activeDevice && (
                   <>
