@@ -305,6 +305,28 @@ class _FastFsHomeShellState extends State<FastFsHomeShell> {
     }
   }
 
+  Future<void> _pickAndSendFolder() async {
+    if (_connectedName == null) {
+      _snack('Connect to Ubuntu first');
+      return;
+    }
+    setState(() => _busy = true);
+    try {
+      final res = await _bt.invokeMethod<Map<dynamic, dynamic>>('pickAndSendFolder');
+      if (res != null) {
+        final count = res['count'];
+        final speed = (res['mbPerSec'] as num?)?.toStringAsFixed(1) ?? '0.0';
+        final mode = res['mode'] == 'wifi' ? 'Turbo Wi-Fi' : 'Bluetooth';
+        _snack('Sent folder ($count files) via $mode ($speed MB/s)');
+        setState(() => _status = 'Sent folder: $count files • $speed MB/s');
+      }
+    } on PlatformException catch (e) {
+      _snack('Folder upload failed: ${e.message}');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
   Future<void> _sendPendingSharedFiles() async {
     if (_connectedName == null) return;
     setState(() => _busy = true);
@@ -498,14 +520,14 @@ class _FastFsHomeShellState extends State<FastFsHomeShell> {
 
         const SizedBox(height: 16),
 
-        // Primary Action Tiles
+        // Primary Action Tiles: Separate Send Files & Send Folder buttons
         Row(
           children: [
             Expanded(
               child: _actionTile(
-                icon: Icons.upload_rounded,
-                title: 'Send to Ubuntu',
-                subtitle: _wifiTurbo ? 'Turbo Wi-Fi' : 'Photos & Files',
+                icon: Icons.upload_file_rounded,
+                title: 'Send Files',
+                subtitle: _wifiTurbo ? 'Turbo Wi-Fi' : 'Photos & Docs',
                 accent: _kAccent,
                 onTap: _busy ? null : _pickAndSendFiles,
               ),
@@ -513,17 +535,25 @@ class _FastFsHomeShellState extends State<FastFsHomeShell> {
             const SizedBox(width: 12),
             Expanded(
               child: _actionTile(
-                icon: Icons.folder_open_rounded,
-                title: 'Ubuntu Files',
-                subtitle: 'Browse & Pull',
-                accent: _kGreen,
-                onTap: () {
-                  setState(() => _tabIndex = 1);
-                  if (_ubuntuEntries.isEmpty) _loadUbuntuDir('');
-                },
+                icon: Icons.drive_folder_upload_rounded,
+                title: 'Send Folder',
+                subtitle: 'Full Tree',
+                accent: const Color(0xFF06B6D4),
+                onTap: _busy ? null : _pickAndSendFolder,
               ),
             ),
           ],
+        ),
+        const SizedBox(height: 12),
+        _actionTile(
+          icon: Icons.folder_open_rounded,
+          title: 'Ubuntu Files',
+          subtitle: 'Browse & Pull folders from laptop',
+          accent: _kGreen,
+          onTap: () {
+            setState(() => _tabIndex = 1);
+            if (_ubuntuEntries.isEmpty) _loadUbuntuDir('');
+          },
         ),
 
         const SizedBox(height: 18),

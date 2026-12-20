@@ -6,7 +6,8 @@ void main() {
       (WidgetTester tester) async {
     await tester.pumpWidget(const FastFsCompanionApp());
     expect(find.text('FastFS'), findsOneWidget);
-    expect(find.text('Send to Ubuntu'), findsOneWidget);
+    expect(find.text('Send Files'), findsOneWidget);
+    expect(find.text('Send Folder'), findsOneWidget);
     expect(find.text('Ubuntu Files'), findsWidgets);
   });
 }

@@ -442,10 +442,12 @@ async fn handle_create_pairing(State(state): State<Arc<HubState>>, headers: Head
 #[derive(Deserialize)]
 struct RawUploadQuery {
     name: Option<String>,
+    relpath: Option<String>,
+    quiet: Option<String>,
 }
 
-/// High-speed raw binary file upload (`PUT /api/upload-raw?name=...`) with 1 MiB BufWriter.
-/// Streams multi-gigabyte photos/videos from Pixel 9 to `~/Downloads/FastFS` at full Wi-Fi speed.
+/// High-speed raw binary file upload (`PUT /api/upload-raw?name=...&relpath=...`) with 1 MiB BufWriter.
+/// Streams multi-gigabyte photos/videos/folders from Pixel 9 to `~/Downloads/FastFS` at full Wi-Fi speed.
 async fn handle_upload_raw(
     State(state): State<Arc<HubState>>,
     headers: HeaderMap,
@@ -465,14 +467,30 @@ async fn handle_upload_raw(
         return StatusCode::UNAUTHORIZED.into_response();
     }
 
-    let raw_name = q.name.unwrap_or_else(|| "pixel_upload.bin".to_string());
-    let clean_name = core_net::sanitize_upload_filename(&raw_name);
-    let category = categorize_filename(&clean_name);
-    let save_dir = dirs::download_dir()
+    let base_root = dirs::download_dir()
         .or_else(dirs::home_dir)
         .unwrap_or_else(|| PathBuf::from("/tmp"))
-        .join("FastFS")
-        .join(category);
+        .join("FastFS");
+
+    let (save_dir, clean_name, category) = if let Some(ref rel_raw) = q.relpath
+        && !rel_raw.trim().is_empty()
+    {
+        let Some((rel_parent, file_name)) = core_net::sanitize_relative_path(rel_raw) else {
+            return StatusCode::FORBIDDEN.into_response();
+        };
+        let label = rel_parent
+            .components()
+            .next()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Folders".to_string());
+        (base_root.join(rel_parent), file_name, label)
+    } else {
+        let raw_name = q.name.unwrap_or_else(|| "pixel_upload.bin".to_string());
+        let clean = core_net::sanitize_upload_filename(&raw_name);
+        let cat = categorize_filename(&clean).to_string();
+        (base_root.join(&cat), clean, cat)
+    };
+
     let _ = std::fs::create_dir_all(&save_dir);
     let mut target = save_dir.join(&clean_name);
     if target.exists() {
@@ -506,13 +524,16 @@ async fn handle_upload_raw(
         .and_then(|s| s.to_str())
         .unwrap_or(&clean_name)
         .to_string();
-    ubuntu::send_desktop_notification(
-        &format!("Received from Pixel 9 ({category})"),
-        &format!(
-            "Saved {saved_name} ({:.1} MB) → FastFS/{category}",
-            total as f64 / (1024.0 * 1024.0)
-        ),
-    );
+    let is_quiet = matches!(q.quiet.as_deref(), Some("1" | "true"));
+    if !is_quiet {
+        ubuntu::send_desktop_notification(
+            &format!("Received from Pixel 9 ({category})"),
+            &format!(
+                "Saved {saved_name} ({:.1} MB) → FastFS/{category}",
+                total as f64 / (1024.0 * 1024.0)
+            ),
+        );
+    }
 
     Json(serde_json::json!({
         "ok": true,

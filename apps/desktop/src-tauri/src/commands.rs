@@ -155,44 +155,109 @@ fn path_to_string(opt: Option<PathBuf>) -> Option<String> {
         .map(|p| p.to_string_lossy().into_owned())
 }
 
+/// Formats a Linux GVFS mount directory name (e.g., `mtp:host=Google_Pixel_9_45281FDAQ006FU`)
+/// into a clean display label and filesystem type (`MTP`, `PTP`, `SMB`, `SFTP`, `GVFS`).
 #[cfg(target_os = "linux")]
-fn detect_mounted_drives() -> Vec<MountedDrive> {
-    let Ok(content) = fs::read_to_string("/proc/mounts") else {
-        return Vec::new();
+fn parse_gvfs_mount_name(dir_name: &str) -> (String, String) {
+    let (fs_type, rest) = if let Some(r) = dir_name.strip_prefix("mtp:host=") {
+        ("MTP", r)
+    } else if let Some(r) = dir_name.strip_prefix("gphoto2:host=") {
+        ("PTP", r)
+    } else if let Some(r) = dir_name.strip_prefix("smb-share:") {
+        ("SMB", r)
+    } else if let Some(r) = dir_name.strip_prefix("sftp:host=") {
+        ("SFTP", r)
+    } else {
+        ("GVFS", dir_name)
     };
 
+    // Strip trailing serial/bus tokens (e.g. `%5Busb%3A001%2C005%5D` or long hex serial)
+    let decoded = rest
+        .replace("%20", " ")
+        .replace("%5B", "[")
+        .replace("%5D", "]")
+        .replace("%3A", ":")
+        .replace("%2C", ",");
+    let trimmed = decoded
+        .split(['[', ','])
+        .next()
+        .unwrap_or(&decoded)
+        .replace('_', " ")
+        .trim()
+        .to_string();
+
+    let label = if trimmed.is_empty() {
+        dir_name.to_string()
+    } else {
+        trimmed
+    };
+    (label, fs_type.to_string())
+}
+
+#[cfg(target_os = "linux")]
+fn detect_mounted_drives() -> Vec<MountedDrive> {
     let mut seen = HashSet::new();
     let mut drives = Vec::new();
 
-    for line in content.lines() {
-        let mut parts = line.split_whitespace();
-        let _device = parts.next();
-        let Some(raw_mount) = parts.next() else {
-            continue;
-        };
-        let Some(fs_type) = parts.next() else {
-            continue;
-        };
+    if let Ok(content) = fs::read_to_string("/proc/mounts") {
+        for line in content.lines() {
+            let mut parts = line.split_whitespace();
+            let _device = parts.next();
+            let Some(raw_mount) = parts.next() else {
+                continue;
+            };
+            let Some(fs_type) = parts.next() else {
+                continue;
+            };
 
-        let mount_path = raw_mount.replace("\\040", " ");
-        let is_user_mount = mount_path.starts_with("/media/")
-            || mount_path.starts_with("/mnt/")
-            || mount_path.starts_with("/run/media/");
+            let mount_path = raw_mount.replace("\\040", " ");
+            let is_user_mount = mount_path.starts_with("/media/")
+                || mount_path.starts_with("/mnt/")
+                || mount_path.starts_with("/run/media/");
 
-        if !is_user_mount || !seen.insert(mount_path.clone()) {
-            continue;
+            if !is_user_mount || !seen.insert(mount_path.clone()) {
+                continue;
+            }
+
+            let name = Path::new(&mount_path)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| mount_path.clone());
+
+            drives.push(MountedDrive {
+                name,
+                path: mount_path,
+                fs_type: fs_type.to_string(),
+            });
         }
+    }
 
-        let name = Path::new(&mount_path)
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| mount_path.clone());
+    // Also detect GNOME/Ubuntu GVFS mounts (USB Android MTP/PTP phones, SMB, SFTP).
+    let gvfs_dir = std::env::var("XDG_RUNTIME_DIR")
+        .map(|d| PathBuf::from(d).join("gvfs"))
+        .ok()
+        .filter(|p| p.is_dir());
 
-        drives.push(MountedDrive {
-            name,
-            path: mount_path,
-            fs_type: fs_type.to_string(),
-        });
+    if let Some(gvfs_root) = gvfs_dir
+        && let Ok(entries) = fs::read_dir(&gvfs_root)
+    {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let mount_path = path.to_string_lossy().into_owned();
+            if !seen.insert(mount_path.clone()) {
+                continue;
+            }
+            let raw_name = entry.file_name().to_string_lossy().into_owned();
+            let (name, fs_type) = parse_gvfs_mount_name(&raw_name);
+            drives.push(MountedDrive {
+                name,
+                path: mount_path,
+                fs_type,
+            });
+        }
     }
 
     drives.sort_by_key(|a| a.name.to_lowercase());

@@ -21,8 +21,8 @@ pub use transfer::{
     sanitize_archive_path, send_paths, start_receiver,
 };
 pub use web_drop::{
-    SharedEntry, WebDropEvent, WebDropHandle, WebDropInfo, sanitize_upload_filename,
-    start_web_drop, start_web_drop_with_pin,
+    SharedEntry, WebDropEvent, WebDropHandle, WebDropInfo, sanitize_relative_path,
+    sanitize_upload_filename, start_web_drop, start_web_drop_with_pin,
 };
 
 /// Unified result type for networking operations.

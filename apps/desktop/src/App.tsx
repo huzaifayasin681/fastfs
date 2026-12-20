@@ -356,6 +356,24 @@ export default function App() {
     [historyIdx],
   );
 
+  // Poll mounted drives & USB/MTP phones every 4s so hot-plugged devices appear live.
+  useEffect(() => {
+    const timer = window.setInterval(async () => {
+      try {
+        const fresh = await invoke<SystemLocations>("get_system_locations");
+        setLocations((prev) => {
+          if (!prev) return fresh;
+          const prevKey = prev.drives.map((d) => `${d.path}|${d.name}`).join(";");
+          const nextKey = fresh.drives.map((d) => `${d.path}|${d.name}`).join(";");
+          return prevKey === nextKey ? prev : fresh;
+        });
+      } catch {
+        // Ignore transient mount read errors.
+      }
+    }, 4000);
+    return () => window.clearInterval(timer);
+  }, []);
+
   // Initial bootstrap: fetch OS locations, engine info, and open Home (or root).
   useEffect(() => {
     let active = true;

@@ -14,6 +14,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.util.Base64
@@ -43,6 +44,14 @@ class MainActivity : FlutterActivity() {
     private val notifChannelId = "fastfs_transfers"
     private val serviceUuid = UUID.fromString("f457f500-9b3a-4c11-a210-fa57f5000001")
     private val pickFilesReqCode = 2026
+    private val pickFolderReqCode = 2027
+
+    private data class UploadItem(
+        val uri: Uri,
+        val name: String,
+        val size: Long,
+        val relPath: String?
+    )
 
     private val ioExec = Executors.newFixedThreadPool(2)
     private val pollExec = Executors.newSingleThreadScheduledExecutor()
@@ -360,24 +369,71 @@ class MainActivity : FlutterActivity() {
         return mapOf("bytes" to totalBytes, "mbPerSec" to mbPerSec, "category" to category)
     }
 
+    private fun collectTreeFiles(treeUri: Uri): List<UploadItem> {
+        val items = mutableListOf<UploadItem>()
+        val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
+        val rootName = rootDocId.substringAfterLast(':').substringAfterLast('/').ifBlank { "Folder" }
+
+        fun walk(parentDocId: String, prefix: String) {
+            val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
+            val projection = arrayOf(
+                DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                DocumentsContract.Document.COLUMN_MIME_TYPE,
+                DocumentsContract.Document.COLUMN_SIZE
+            )
+            contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+                while (cursor.moveToNext()) {
+                    val docId = cursor.getString(0) ?: continue
+                    val name = cursor.getString(1) ?: "file.bin"
+                    val mime = cursor.getString(2) ?: ""
+                    val size = if (cursor.isNull(3)) -1L else cursor.getLong(3)
+                    val rel = "$prefix/$name"
+                    if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                        walk(docId, rel)
+                    } else {
+                        val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+                        items.add(UploadItem(docUri, name, size, rel))
+                    }
+                }
+            }
+        }
+
+        walk(rootDocId, rootName)
+        return items
+    }
+
     private fun streamUploadUris(uris: List<Uri>): Map<String, Any> {
+        val items = uris.map { uri ->
+            val (name, size) = resolveFileMeta(uri)
+            UploadItem(uri, name, size, null)
+        }
+        return streamUploadItems(items)
+    }
+
+    private fun streamUploadItems(items: List<UploadItem>): Map<String, Any> {
         val startNs = System.nanoTime()
         var grandTotalBytes = 0L
         var sentCount = 0
-        var mode = "bluetooth"
-
         val base = fastBaseUrl
         val devId = fastDeviceId
         val secret = fastSecret
         val useWifi = fastWifiReady && base != null && devId != null && secret != null
+        val mode = if (useWifi) "wifi" else "bluetooth"
+        val isFolderBatch = items.any { it.relPath != null }
 
         if (useWifi) {
-            mode = "wifi"
-            for (uri in uris) {
-                val (name, knownSize) = resolveFileMeta(uri)
-                val category = categorizeFilename(name)
+            for (item in items) {
+                val name = item.name
+                val knownSize = item.size
+                val category = item.relPath?.substringBefore('/') ?: categorizeFilename(name)
                 val encName = URLEncoder.encode(name, "UTF-8")
-                val conn = URL("$base/api/upload-raw?name=$encName").openConnection() as HttpURLConnection
+                val relParam = if (item.relPath != null) {
+                    "&relpath=${URLEncoder.encode(item.relPath, "UTF-8")}&quiet=1"
+                } else {
+                    ""
+                }
+                val conn = URL("$base/api/upload-raw?name=$encName$relParam").openConnection() as HttpURLConnection
                 conn.requestMethod = "PUT"
                 conn.doOutput = true
                 conn.connectTimeout = 4000
@@ -390,7 +446,7 @@ class MainActivity : FlutterActivity() {
                 val fileStartNs = System.nanoTime()
                 var fileBytes = 0L
                 var lastEmitMs = 0L
-                contentResolver.openInputStream(uri)?.use { input ->
+                contentResolver.openInputStream(item.uri)?.use { input ->
                     conn.outputStream.use { out ->
                         val buf = ByteArray(256 * 1024)
                         while (true) {
@@ -404,7 +460,8 @@ class MainActivity : FlutterActivity() {
                                 lastEmitMs = nowMs
                                 val secEl = ((System.nanoTime() - fileStartNs) / 1e9).coerceAtLeast(0.001)
                                 val speed = (fileBytes / (1024.0 * 1024.0)) / secEl
-                                emitProgress("upload", name, fileBytes, knownSize, speed, false, category)
+                                val label = if (isFolderBatch) "${sentCount + 1}/${items.size} $name" else name
+                                emitProgress("upload", label, fileBytes, knownSize, speed, false, category)
                             }
                         }
                         out.flush()
@@ -414,16 +471,25 @@ class MainActivity : FlutterActivity() {
                 conn.disconnect()
                 if (code != 200) throw IllegalStateException("Ubuntu HTTP $code on $name")
                 val fileSec = ((System.nanoTime() - fileStartNs) / 1e9).coerceAtLeast(0.001)
-                emitProgress("upload", name, fileBytes, fileBytes, (fileBytes / (1024.0 * 1024.0)) / fileSec, true, category)
                 sentCount++
+                val isLast = sentCount == items.size
+                emitProgress(
+                    "upload",
+                    if (isFolderBatch && isLast) "$category ($sentCount files)" else name,
+                    fileBytes,
+                    fileBytes,
+                    (fileBytes / (1024.0 * 1024.0)) / fileSec,
+                    !isFolderBatch || isLast,
+                    category
+                )
             }
         } else {
             val w = btWriter ?: throw IllegalStateException("Not connected to Ubuntu")
             val r = btReader ?: throw IllegalStateException("Not connected to Ubuntu")
-            for (uri in uris) {
-                val (name, _) = resolveFileMeta(uri)
-                val category = categorizeFilename(name)
-                val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() }
+            for (item in items) {
+                val name = item.name
+                val category = item.relPath?.substringBefore('/') ?: categorizeFilename(name)
+                val bytes = contentResolver.openInputStream(item.uri)?.use { it.readBytes() }
                     ?: throw IllegalStateException("Cannot read $name")
                 grandTotalBytes += bytes.size
                 emitProgress("upload", name, bytes.size.toLong() / 2, bytes.size.toLong(), 0.2, false, category)
@@ -436,8 +502,8 @@ class MainActivity : FlutterActivity() {
                     w.flush()
                     r.readLine()
                 }
-                emitProgress("upload", name, bytes.size.toLong(), bytes.size.toLong(), 0.2, true, category)
                 sentCount++
+                emitProgress("upload", name, bytes.size.toLong(), bytes.size.toLong(), 0.2, sentCount == items.size, category)
             }
         }
 
@@ -454,12 +520,33 @@ class MainActivity : FlutterActivity() {
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode == pickFilesReqCode) {
+        if (requestCode == pickFilesReqCode || requestCode == pickFolderReqCode) {
             val cb = pendingFilePickerResult
             pendingFilePickerResult = null
             if (cb == null) return
             if (resultCode != Activity.RESULT_OK || data == null) {
                 cb.success(null)
+                return
+            }
+            if (requestCode == pickFolderReqCode) {
+                val treeUri = data.data
+                if (treeUri == null) {
+                    cb.success(null)
+                    return
+                }
+                ioExec.execute {
+                    try {
+                        val items = collectTreeFiles(treeUri)
+                        if (items.isEmpty()) {
+                            runOnUiThread { cb.error("EMPTY_FOLDER", "Selected folder has no files", null) }
+                            return@execute
+                        }
+                        val res = streamUploadItems(items)
+                        runOnUiThread { cb.success(res) }
+                    } catch (e: Exception) {
+                        runOnUiThread { cb.error("UPLOAD_ERR", e.message ?: "Folder upload failed", null) }
+                    }
+                }
                 return
             }
             val uris = mutableListOf<Uri>()
@@ -673,6 +760,12 @@ class MainActivity : FlutterActivity() {
                         }
                         @Suppress("DEPRECATION")
                         startActivityForResult(intent, pickFilesReqCode)
+                    }
+                    "pickAndSendFolder" -> {
+                        pendingFilePickerResult = result
+                        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
+                        @Suppress("DEPRECATION")
+                        startActivityForResult(intent, pickFolderReqCode)
                     }
                     "getPendingShare" -> {
                         val names = pendingSharedUris.map { resolveFileMeta(it).first }
