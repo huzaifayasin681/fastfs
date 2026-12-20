@@ -252,6 +252,39 @@ pub fn sanitize_upload_filename(raw: &str) -> String {
     }
 }
 
+/// Strictly sanitizes a relative path (e.g., `MyAlbum/day1/pic.jpg`) from a folder upload.
+///
+/// Rejects any `..` traversal component, absolute root, drive prefix, or control bytes.
+/// Returns `Some((parent_rel_dir, clean_filename))` on valid relative paths, or `None` if unsafe/empty.
+#[must_use]
+pub fn sanitize_relative_path(raw: &str) -> Option<(PathBuf, String)> {
+    if raw.contains('\0') || raw.chars().any(char::is_control) {
+        return None;
+    }
+    let mut parts: Vec<String> = Vec::new();
+    for seg in raw.split(['/', '\\']) {
+        let trimmed = seg.trim();
+        if trimmed.is_empty() || trimmed == "." {
+            continue;
+        }
+        if trimmed == ".." || trimmed.ends_with(':') {
+            return None;
+        }
+        parts.push(trimmed.to_string());
+    }
+    let file_part = parts.pop()?;
+    let clean_file = sanitize_upload_filename(&file_part);
+    let mut parent = PathBuf::new();
+    for dir in parts {
+        let clean_dir = dir.trim_matches('.');
+        if clean_dir.is_empty() {
+            return None;
+        }
+        parent.push(clean_dir);
+    }
+    Some((parent, clean_file))
+}
+
 /// Resolves a collision-free destination path inside `save_dir` (e.g., `photo (1).jpg`).
 fn deduplicate_save_path(save_dir: &Path, clean_name: &str) -> (PathBuf, String) {
     let candidate = save_dir.join(clean_name);
@@ -549,9 +582,13 @@ fn render_mobile_page(state: &WebDropState) -> String {
       </div>
     </div>
     <div id="drop" class="drop">
-      <div style="font-size:14px;color:#d4d4d8">Tap to choose photos, videos, or files</div>
-      <button class="btn" type="button" id="pickBtn">Select Files</button>
+      <div style="font-size:14px;color:#d4d4d8">Choose files or an entire folder to transfer</div>
+      <div style="display:flex;justify-content:center;gap:8px;flex-wrap:wrap;margin-top:10px">
+        <button class="btn" type="button" id="pickBtn" style="margin-top:0">Select Files</button>
+        <button class="btn-sec" type="button" id="pickFolderBtn" style="padding:8px 14px;font-size:13px">Select Folder</button>
+      </div>
       <input id="fileInput" type="file" multiple style="display:none" />
+      <input id="folderInput" type="file" webkitdirectory directory multiple style="display:none" />
     </div>
     <div id="pbar" class="pbar"><div id="pfill" class="pfill"></div></div>
     <div id="status" class="status"></div>
@@ -607,6 +644,7 @@ fn render_mobile_page(state: &WebDropState) -> String {
   refreshPcText();
   setInterval(refreshPcText, 3000);
   const input = document.getElementById('fileInput');
+  const folderInput = document.getElementById('folderInput');
   const drop = document.getElementById('drop');
   const pbar = document.getElementById('pbar');
   const pfill = document.getElementById('pfill');
@@ -726,61 +764,135 @@ fn render_mobile_page(state: &WebDropState) -> String {
   }};
   loadDirs('');
 
-  document.getElementById('pickBtn').onclick = () => input.click();
-  drop.onclick = (e) => {{ if (e.target.id !== 'pickBtn') input.click(); }};
+  document.getElementById('pickBtn').onclick = (e) => {{ e.stopPropagation(); input.click(); }};
+  document.getElementById('pickFolderBtn').onclick = (e) => {{ e.stopPropagation(); folderInput.click(); }};
+  drop.onclick = (e) => {{ if (e.target.id !== 'pickBtn' && e.target.id !== 'pickFolderBtn') input.click(); }};
   drop.ondragover = (e) => {{ e.preventDefault(); drop.classList.add('over'); }};
   drop.ondragleave = () => drop.classList.remove('over');
-  drop.ondrop = (e) => {{ e.preventDefault(); drop.classList.remove('over'); uploadFiles(e.dataTransfer.files); }};
+  drop.ondrop = async (e) => {{
+    e.preventDefault();
+    drop.classList.remove('over');
+    const items = e.dataTransfer.items;
+    if (items && items.length && items[0].webkitGetAsEntry) {{
+      const collected = [];
+      async function walkEntry(entry, prefix) {{
+        if (!entry) return;
+        if (entry.isFile) {{
+          await new Promise((res) => entry.file((f) => {{
+            collected.push({{ file: f, relPath: prefix ? prefix + '/' + f.name : f.name }});
+            res();
+          }}, () => res()));
+        }} else if (entry.isDirectory) {{
+          const reader = entry.createReader();
+          const dirPrefix = prefix ? prefix + '/' + entry.name : entry.name;
+          let batch = [];
+          do {{
+            batch = await new Promise((res) => reader.readEntries(res, () => res([])));
+            for (const child of batch) await walkEntry(child, dirPrefix);
+          }} while (batch.length > 0);
+        }}
+      }}
+      for (const it of items) {{
+        const entry = it.webkitGetAsEntry();
+        if (entry) await walkEntry(entry, '');
+      }}
+      if (collected.length) {{
+        uploadEntries(collected);
+        return;
+      }}
+    }}
+    uploadFiles(e.dataTransfer.files);
+  }};
   input.onchange = () => uploadFiles(input.files);
+  folderInput.onchange = () => uploadFiles(folderInput.files);
 
-  async function uploadFiles(files) {{
-    if (!files || !files.length) return;
+  function uploadFiles(fileList) {{
+    if (!fileList || !fileList.length) return;
+    const entries = Array.from(fileList).map((f) => ({{
+      file: f,
+      relPath: f.webkitRelativePath && f.webkitRelativePath.length ? f.webkitRelativePath : ''
+    }}));
+    uploadEntries(entries);
+  }}
+
+  async function uploadEntries(entries) {{
+    if (!entries || !entries.length) return;
     pbar.style.display = 'block';
-    const total = files.length;
-    let done = 0;
-    for (const f of files) {{
-      await new Promise((resolve, reject) => {{
-        const xhr = new XMLHttpRequest();
-        const pinInput = document.getElementById('pinInput');
-        const pinParam = pinInput ? '&pin=' + encodeURIComponent(pinInput.value.trim()) : '';
-        const destParam = selectedDestPath ? '&dest=' + encodeURIComponent(selectedDestPath) : '';
-        const orgParam = organizeChk && organizeChk.checked ? '&organize=1' : '';
-        const url = '/{token}/upload-raw?name=' + encodeURIComponent(f.name) + destParam + orgParam + pinParam;
-        const t0 = performance.now();
-        xhr.open('PUT', url);
-        if (pinInput && pinInput.value.trim()) xhr.setRequestHeader('X-FastFS-Pin', pinInput.value.trim());
-        pfill.style.width = '0%';
-        statusEl.textContent = 'Uploading (' + (done + 1) + '/' + total + ') ' + f.name + '...';
-        xhr.upload.onprogress = (ev) => {{
-          if (ev.lengthComputable) {{
-            const pct = Math.round((ev.loaded / ev.total) * 100);
-            const secs = Math.max((performance.now() - t0) / 1000, 0.05);
-            const mbps = (ev.loaded / 1000000 / secs).toFixed(1);
-            pfill.style.width = pct + '%';
-            statusEl.textContent = 'Uploading (' + (done + 1) + '/' + total + ') ' + pct + '% — ' + mbps + ' MB/s';
-          }}
-        }};
-        xhr.onload = () => {{
-          if (xhr.status >= 200 && xhr.status < 300) {{
-            done++;
-            pfill.style.width = '100%';
+    pfill.style.width = '0%';
+    const totalFiles = entries.length;
+    const totalBytes = entries.reduce((sum, e) => sum + (e.file.size || 0), 0);
+    const inFlightLoaded = new Array(totalFiles).fill(0);
+    let doneFiles = 0;
+    let failedFiles = 0;
+    const t0 = performance.now();
+    const hasFolder = entries.some((e) => e.relPath && e.relPath.includes('/'));
+
+    function updateProgress(activeName) {{
+      const loaded = inFlightLoaded.reduce((a, b) => a + b, 0);
+      const pct = totalBytes > 0
+        ? Math.min(100, Math.round((loaded / totalBytes) * 100))
+        : Math.round((doneFiles / totalFiles) * 100);
+      const secs = Math.max((performance.now() - t0) / 1000, 0.05);
+      const mbps = (loaded / 1000000 / secs).toFixed(1);
+      pfill.style.width = pct + '%';
+      statusEl.textContent = 'Uploading ' + doneFiles + '/' + totalFiles + ' (' + pct + '% — ' + mbps + ' MB/s) ' + activeName;
+    }}
+
+    let nextIdx = 0;
+    const CONCURRENCY = hasFolder ? 4 : 2;
+
+    async function worker() {{
+      while (nextIdx < totalFiles) {{
+        const idx = nextIdx++;
+        const {{ file, relPath }} = entries[idx];
+        await new Promise((resolve) => {{
+          const xhr = new XMLHttpRequest();
+          const pinInput = document.getElementById('pinInput');
+          const pinParam = pinInput && pinInput.value.trim() ? '&pin=' + encodeURIComponent(pinInput.value.trim()) : '';
+          const destParam = selectedDestPath ? '&dest=' + encodeURIComponent(selectedDestPath) : '';
+          const orgParam = !relPath && organizeChk && organizeChk.checked ? '&organize=1' : '';
+          const relParam = relPath ? '&relpath=' + encodeURIComponent(relPath) : '';
+          const url = '/{token}/upload-raw?name=' + encodeURIComponent(file.name) + relParam + destParam + orgParam + pinParam;
+          xhr.open('PUT', url);
+          if (pinInput && pinInput.value.trim()) xhr.setRequestHeader('X-FastFS-Pin', pinInput.value.trim());
+          xhr.upload.onprogress = (ev) => {{
+            if (ev.lengthComputable) {{
+              inFlightLoaded[idx] = ev.loaded;
+              updateProgress(relPath || file.name);
+            }}
+          }};
+          xhr.onload = () => {{
+            if (xhr.status >= 200 && xhr.status < 300) {{
+              inFlightLoaded[idx] = file.size || 0;
+              doneFiles++;
+              updateProgress(relPath || file.name);
+            }} else {{
+              failedFiles++;
+            }}
             resolve();
-          }} else {{
-            statusEl.textContent = 'Upload failed (HTTP ' + xhr.status + ')';
-            reject(new Error('HTTP ' + xhr.status));
-          }}
-        }};
-        xhr.onerror = () => {{
-          statusEl.textContent = 'Network error during upload.';
-          reject(new Error('network error'));
-        }};
-        xhr.send(f);
-      }}).catch(() => {{}});
+          }};
+          xhr.onerror = () => {{
+            failedFiles++;
+            resolve();
+          }};
+          xhr.send(file);
+        }});
+      }}
     }}
-    if (done === total) {{
-      statusEl.textContent = 'Uploaded ' + total + ' file(s) to ' + selectedDestLabel + '!';
-      input.value = '';
+
+    const workers = [];
+    for (let i = 0; i < Math.min(CONCURRENCY, totalFiles); i++) workers.push(worker());
+    await Promise.all(workers);
+
+    if (failedFiles === 0) {{
+      pfill.style.width = '100%';
+      const kind = hasFolder ? 'folder (' + totalFiles + ' files)' : totalFiles + ' file(s)';
+      statusEl.textContent = 'Uploaded ' + kind + ' to ' + selectedDestLabel + '!';
+    }} else {{
+      statusEl.textContent = 'Uploaded ' + doneFiles + '/' + totalFiles + ' (' + failedFiles + ' failed).';
     }}
+    input.value = '';
+    folderInput.value = '';
   }}
 </script>
 </body>
@@ -812,15 +924,17 @@ struct UploadResponse {
 #[derive(Deserialize)]
 struct RawUploadQuery {
     name: Option<String>,
+    relpath: Option<String>,
     dest: Option<String>,
     organize: Option<String>,
     pin: Option<String>,
 }
 
-/// High-speed raw binary streaming upload (`PUT /{token}/upload-raw?name=...&dest=...`).
+/// High-speed raw binary streaming upload (`PUT /{token}/upload-raw?name=...&relpath=...&dest=...`).
 ///
 /// Bypasses `multipart/form-data` boundary scanning completely and buffers writes
 /// into a 1 MiB `BufWriter<TokioFile>` to eliminate per-chunk `spawn_blocking` stalls.
+/// When `relpath` is provided (folder upload), nested subdirectories are created safely inside `dest`.
 async fn handle_upload_raw(
     AxumPath(token): AxumPath<String>,
     Query(query): Query<RawUploadQuery>,
@@ -839,13 +953,28 @@ async fn handle_upload_raw(
         return (StatusCode::FORBIDDEN, "invalid destination folder").into_response();
     };
 
-    let raw_name = query.name.unwrap_or_else(|| "upload.bin".to_string());
-    let clean_name = sanitize_upload_filename(&raw_name);
-    let organize = matches!(query.organize.as_deref(), Some("1" | "true" | "yes"));
-    let target_dir = if organize {
-        base_dir.join(categorize_filename(&clean_name))
+    let (target_dir, clean_name, display_prefix) = if let Some(ref rel_raw) = query.relpath
+        && !rel_raw.trim().is_empty()
+    {
+        let Some((rel_parent, file_name)) = sanitize_relative_path(rel_raw) else {
+            return (StatusCode::FORBIDDEN, "invalid relative folder path").into_response();
+        };
+        let prefix = if rel_parent.as_os_str().is_empty() {
+            None
+        } else {
+            Some(rel_parent.to_string_lossy().replace('\\', "/"))
+        };
+        (base_dir.join(rel_parent), file_name, prefix)
     } else {
-        base_dir
+        let raw_name = query.name.unwrap_or_else(|| "upload.bin".to_string());
+        let clean = sanitize_upload_filename(&raw_name);
+        let organize = matches!(query.organize.as_deref(), Some("1" | "true" | "yes"));
+        let dir = if organize {
+            base_dir.join(categorize_filename(&clean))
+        } else {
+            base_dir
+        };
+        (dir, clean, None)
     };
 
     if let Err(e) = fs::create_dir_all(&target_dir) {
@@ -853,6 +982,10 @@ async fn handle_upload_raw(
     }
 
     let (dest_path, final_name) = deduplicate_save_path(&target_dir, &clean_name);
+    let reported_name = match display_prefix {
+        Some(p) => format!("{p}/{final_name}"),
+        None => final_name.clone(),
+    };
 
     let file = match TokioFile::create(&dest_path).await {
         Ok(f) => f,
@@ -881,14 +1014,14 @@ async fn handle_upload_raw(
     }
 
     let _ = state.event_tx.send(WebDropEvent::FileUploaded {
-        file_name: final_name.clone(),
+        file_name: reported_name.clone(),
         saved_path: dest_path,
         bytes_written,
     });
 
     Json(UploadResponse {
         uploaded: vec![UploadedFileSummary {
-            file_name: final_name,
+            file_name: reported_name,
             bytes_written,
         }],
     })
@@ -1643,6 +1776,30 @@ mod tests {
         );
         let (s_esc, _) = raw_http_request(info.port, req_escape.as_bytes()).await;
         assert_eq!(s_esc, 403);
+
+        // 5. Folder upload with nested `relpath` preserves full directory hierarchy
+        let code_bytes = b"fn main() {}";
+        let req_folder = format!(
+            "PUT /{}/upload-raw?name=main.rs&relpath=MyApp%2Fsrc%2Fmain.rs&dest={dest_rel} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            info.token,
+            code_bytes.len()
+        );
+        let mut full_folder = req_folder.into_bytes();
+        full_folder.extend_from_slice(code_bytes);
+        let (s_fld, _) = raw_http_request(info.port, &full_folder).await;
+        assert_eq!(s_fld, 200);
+        assert_eq!(
+            fs::read(created_dir.join("MyApp/src/main.rs")).expect("nested folder upload"),
+            code_bytes
+        );
+
+        // 6. Malicious `relpath` with `..` is rejected with 403 Forbidden
+        let req_bad_rel = format!(
+            "PUT /{}/upload-raw?name=passwd&relpath=..%2F..%2Fetc%2Fpasswd HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 3\r\nConnection: close\r\n\r\nbad",
+            info.token
+        );
+        let (s_bad_rel, _) = raw_http_request(info.port, req_bad_rel.as_bytes()).await;
+        assert_eq!(s_bad_rel, 403);
 
         handle.shutdown();
     }
