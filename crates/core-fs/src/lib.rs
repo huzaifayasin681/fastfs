@@ -22,8 +22,8 @@ pub use analyzer::{DiskUsageReport, LargeFileItem, UsageItem, analyze_disk_usage
 pub use archive::{ArchiveReport, compress_to_zip, extract_archive};
 pub use content_search::{ContentMatch, ContentSearchResponse, search_file_contents};
 pub use copier::{
-    ConflictPolicy, CopyOptions, CopyReport, TransferProgress, copy_directory, deduplicate_path,
-    delete_permanent, move_path,
+    ConflictPolicy, CopyOptions, CopyReport, TransferProgress, copy_directory, copy_file_streaming,
+    deduplicate_path, delete_permanent, is_single_threaded_mount, move_path,
 };
 pub use crypto::{decrypt_file, encrypt_file};
 pub use duplicates::{DuplicateGroup, DuplicateReport, find_duplicates};

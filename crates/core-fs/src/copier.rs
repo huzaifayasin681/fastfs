@@ -5,7 +5,8 @@
 //! zero-copy (via `std::fs::copy`), atomic cancellation, and throttled
 //! monotonic progress reporting.
 
-use std::fs;
+use std::fs::{self, File};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -23,6 +24,28 @@ use crate::{FsError, Result};
 const PROGRESS_INTERVAL_MS: u64 = 50;
 /// File-count cadence for progress updates on fast small-file batches.
 const PROGRESS_FILE_BATCH: usize = 256;
+/// Files at or above this size (16 MiB) use chunked streaming so multi-GB transfers
+/// report smooth live progress and honor cancellation mid-file.
+const LARGE_FILE_STREAM_THRESHOLD: u64 = 16 * 1024 * 1024;
+/// Buffer size (4 MiB) for chunked large-file and FUSE/MTP streaming copies.
+const STREAM_COPY_BUF_SIZE: usize = 4 * 1024 * 1024;
+/// Maximum number of per-file error strings stored in [`CopyReport::errors`] to prevent
+/// unbounded memory / IPC payload blowups on 100k+ file batches.
+const MAX_RECORDED_ERRORS: usize = 100;
+/// Abort a batch cleanly if this many consecutive I/O errors occur (e.g. USB/MTP disconnect).
+const CONSECUTIVE_IO_ABORT_LIMIT: usize = 32;
+
+/// Returns `true` if `path` resides on a FUSE/GVFS/MTP/PTP/network mount that does not
+/// tolerate concurrent multi-threaded I/O (e.g. Android USB MTP via `gvfsd-mtp`).
+#[must_use]
+pub fn is_single_threaded_mount(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    s.contains("/gvfs/")
+        || s.contains("mtp:")
+        || s.contains("gphoto2:")
+        || s.contains("smb-share:")
+        || s.contains("sftp:")
+}
 
 /// How [`copy_directory`] and [`move_path`] handle pre-existing destination files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -138,6 +161,7 @@ struct CopyState<'a> {
     src: &'a Path,
     dst: &'a Path,
     opts: &'a CopyOptions,
+    force_streaming: bool,
     start: Instant,
     total_files: usize,
     total_bytes: u64,
@@ -145,6 +169,9 @@ struct CopyState<'a> {
     files_skipped: AtomicUsize,
     bytes_copied: AtomicU64,
     cancelled: AtomicBool,
+    aborted_io: AtomicBool,
+    consecutive_errors: AtomicUsize,
+    total_errors: AtomicUsize,
     cancel_flag: Option<Arc<AtomicBool>>,
     progress_tx: Option<mpsc::Sender<TransferProgress>>,
     progress_gate: Mutex<u64>,
@@ -153,6 +180,9 @@ struct CopyState<'a> {
 
 impl<'a> CopyState<'a> {
     fn is_cancelled(&self) -> bool {
+        if self.aborted_io.load(Ordering::Relaxed) {
+            return true;
+        }
         if let Some(ref flag) = self.cancel_flag
             && flag.load(Ordering::Relaxed)
         {
@@ -193,8 +223,20 @@ impl<'a> CopyState<'a> {
     }
 
     fn record_error(&self, path: &Path, err: impl std::fmt::Display) {
-        if let Ok(mut guard) = self.errors.lock() {
+        let count = self.total_errors.fetch_add(1, Ordering::Relaxed) + 1;
+        let streak = self.consecutive_errors.fetch_add(1, Ordering::Relaxed) + 1;
+        if let Ok(mut guard) = self.errors.lock()
+            && guard.len() < MAX_RECORDED_ERRORS
+        {
             guard.push(format!("{}: {err}", path.display()));
+        }
+        if streak >= CONSECUTIVE_IO_ABORT_LIMIT
+            && !self.aborted_io.swap(true, Ordering::Relaxed)
+            && let Ok(mut guard) = self.errors.lock()
+        {
+            guard.push(format!(
+                "Aborted after {streak} consecutive I/O errors (device or mount disconnected; {count} total errors)."
+            ));
         }
     }
 
@@ -236,6 +278,7 @@ impl<'a> CopyState<'a> {
         if entry.is_symlink {
             match copy_symlink(&entry.path, &dest_path, self.opts.overwrite) {
                 Ok(()) => {
+                    self.consecutive_errors.store(0, Ordering::Relaxed);
                     let copied = self.files_copied.fetch_add(1, Ordering::Relaxed) + 1;
                     let processed = copied + self.files_skipped.load(Ordering::Relaxed);
                     self.maybe_emit_progress(processed, &entry.name, false);
@@ -245,16 +288,104 @@ impl<'a> CopyState<'a> {
             return;
         }
 
-        match copy_regular_file(&entry.path, &dest_path, self.opts.preserve_permissions) {
-            Ok(bytes) => {
+        let use_streaming = self.force_streaming || entry.size_bytes >= LARGE_FILE_STREAM_THRESHOLD;
+        let res = if use_streaming {
+            copy_file_streaming(
+                &entry.path,
+                &dest_path,
+                self.opts.preserve_permissions && !self.force_streaming,
+                true,
+                self.cancel_flag.as_deref(),
+                |chunk_bytes| {
+                    self.bytes_copied.fetch_add(chunk_bytes, Ordering::Relaxed);
+                    let processed = self.files_copied.load(Ordering::Relaxed)
+                        + self.files_skipped.load(Ordering::Relaxed);
+                    self.maybe_emit_progress(processed, &entry.name, false);
+                },
+            )
+        } else {
+            copy_regular_file(&entry.path, &dest_path, self.opts.preserve_permissions).inspect(
+                |&bytes| {
+                    self.bytes_copied.fetch_add(bytes, Ordering::Relaxed);
+                },
+            )
+        };
+
+        match res {
+            Ok(_) => {
+                self.consecutive_errors.store(0, Ordering::Relaxed);
                 let copied = self.files_copied.fetch_add(1, Ordering::Relaxed) + 1;
-                self.bytes_copied.fetch_add(bytes, Ordering::Relaxed);
                 let processed = copied + self.files_skipped.load(Ordering::Relaxed);
                 self.maybe_emit_progress(processed, &entry.name, false);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                self.cancelled.store(true, Ordering::Relaxed);
             }
             Err(e) => self.record_error(&entry.path, e),
         }
     }
+}
+
+/// Copies a single file with chunked streaming (4 MiB buffer) when the file is large
+/// (`>= 16 MiB`) or when `force_streaming` is `true` (e.g., GVFS/MTP mounts).
+///
+/// Emits `on_chunk(bytes_written)` after each chunk so multi-gigabyte copies report
+/// smooth live progress and respond immediately to `cancel_flag`.
+pub fn copy_file_streaming<F>(
+    src: &Path,
+    dst: &Path,
+    preserve_permissions: bool,
+    force_streaming: bool,
+    cancel_flag: Option<&AtomicBool>,
+    mut on_chunk: F,
+) -> std::io::Result<u64>
+where
+    F: FnMut(u64),
+{
+    let size = fs::metadata(src).map(|m| m.len()).unwrap_or(0);
+    if !force_streaming && size < LARGE_FILE_STREAM_THRESHOLD {
+        let bytes = copy_regular_file(src, dst, preserve_permissions)?;
+        if bytes > 0 {
+            on_chunk(bytes);
+        }
+        return Ok(bytes);
+    }
+
+    let mut reader = File::open(src)?;
+    let mut writer = File::create(dst)?;
+    let mut buf = vec![0u8; STREAM_COPY_BUF_SIZE];
+    let mut total: u64 = 0;
+
+    loop {
+        if let Some(flag) = cancel_flag
+            && flag.load(Ordering::Relaxed)
+        {
+            drop(writer);
+            let _ = fs::remove_file(dst);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "transfer cancelled",
+            ));
+        }
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        writer.write_all(&buf[..n])?;
+        total += n as u64;
+        on_chunk(n as u64);
+    }
+
+    writer.flush()?;
+
+    if preserve_permissions
+        && !is_single_threaded_mount(dst)
+        && let Ok(meta) = reader.metadata()
+    {
+        let _ = fs::set_permissions(dst, meta.permissions());
+    }
+
+    Ok(total)
 }
 
 fn copy_symlink(src: &Path, dst: &Path, overwrite: bool) -> std::io::Result<()> {
@@ -306,12 +437,14 @@ pub fn copy_directory(
 ) -> Result<CopyReport> {
     let start = Instant::now();
 
-    // Step 1: Fast parallel scan of source tree.
+    let single_threaded = is_single_threaded_mount(src) || is_single_threaded_mount(dst);
+
+    // Step 1: Fast parallel scan of source tree (serialized on MTP/GVFS mounts).
     let scan_opts = ScanOptions {
         respect_gitignore: opts.respect_gitignore,
         include_hidden: opts.include_hidden,
         follow_symlinks: false,
-        threads: opts.threads,
+        threads: if single_threaded { 1 } else { opts.threads },
     };
     let scan = scan_directory(src, &scan_opts)?;
 
@@ -362,11 +495,14 @@ pub fn copy_directory(
         }
     }
 
-    // Step 3: Parallel file copy via `rayon`.
+    // Step 3: Parallel file copy via `rayon` (strictly serialized on MTP/GVFS mounts).
+    let initial_err_count = dir_errors.len();
+    dir_errors.truncate(MAX_RECORDED_ERRORS);
     let state = CopyState {
         src,
         dst,
         opts,
+        force_streaming: single_threaded,
         start,
         total_files: files.len(),
         total_bytes: scan.total_bytes,
@@ -374,13 +510,23 @@ pub fn copy_directory(
         files_skipped: AtomicUsize::new(0),
         bytes_copied: AtomicU64::new(0),
         cancelled: AtomicBool::new(false),
+        aborted_io: AtomicBool::new(false),
+        consecutive_errors: AtomicUsize::new(0),
+        total_errors: AtomicUsize::new(initial_err_count),
         cancel_flag,
         progress_tx,
         progress_gate: Mutex::new(0),
         errors: Mutex::new(dir_errors),
     };
 
-    if opts.threads > 0 {
+    if single_threaded {
+        for entry in &files {
+            if state.is_cancelled() {
+                break;
+            }
+            state.copy_entry(entry);
+        }
+    } else if opts.threads > 0 {
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(opts.threads)
             .build()
@@ -412,7 +558,14 @@ pub fn copy_directory(
         0.0
     };
 
-    let errors = state.errors.into_inner().unwrap_or_default();
+    let total_errors = state.total_errors.load(Ordering::Relaxed);
+    let mut errors = state.errors.into_inner().unwrap_or_default();
+    if total_errors > MAX_RECORDED_ERRORS {
+        errors.push(format!(
+            "...and {} more errors omitted",
+            total_errors - MAX_RECORDED_ERRORS
+        ));
+    }
 
     debug!(
         src = %src.display(),
@@ -913,5 +1066,52 @@ mod tests {
         assert_eq!(count, 2);
         assert!(!f1.exists());
         assert!(!d1.exists());
+    }
+
+    #[test]
+    fn single_threaded_mount_detection_identifies_gvfs_mtp() {
+        assert!(is_single_threaded_mount(Path::new(
+            "/run/user/1000/gvfs/mtp:host=Google_Pixel_9"
+        )));
+        assert!(is_single_threaded_mount(Path::new(
+            "/run/user/1000/gvfs/gphoto2:host=Pixel"
+        )));
+        assert!(!is_single_threaded_mount(Path::new(
+            "/home/huzaifa/Downloads/FastFS"
+        )));
+    }
+
+    #[test]
+    fn copy_file_streaming_emits_chunks_and_honors_mid_file_cancel() {
+        let tmp = TempDir::new().expect("create tmp");
+        let src = tmp.path().join("big.bin");
+        let dst = tmp.path().join("big_copy.bin");
+        let data = vec![0xABu8; 5 * 1024 * 1024]; // 5 MiB (> 1 streaming chunk of 4 MiB)
+        fs::write(&src, &data).expect("write 5 MiB");
+
+        let mut chunks = 0usize;
+        let mut total_reported = 0u64;
+        let written = copy_file_streaming(&src, &dst, true, true, None, |n| {
+            chunks += 1;
+            total_reported += n;
+        })
+        .expect("streaming copy succeeds");
+        assert_eq!(written, data.len() as u64);
+        assert_eq!(total_reported, data.len() as u64);
+        assert!(chunks >= 2, "expected at least 2 chunks for 5 MiB file");
+        assert_eq!(fs::read(&dst).unwrap().len(), data.len());
+
+        // Mid-file cancellation removes partial destination and returns Interrupted
+        let dst_cancel = tmp.path().join("cancelled.bin");
+        let flag = AtomicBool::new(false);
+        let res = copy_file_streaming(&src, &dst_cancel, true, true, Some(&flag), |_| {
+            flag.store(true, Ordering::Relaxed);
+        });
+        assert!(res.is_err());
+        assert_eq!(res.unwrap_err().kind(), std::io::ErrorKind::Interrupted);
+        assert!(
+            !dst_cancel.exists(),
+            "partial cancelled file must be cleaned up"
+        );
     }
 }

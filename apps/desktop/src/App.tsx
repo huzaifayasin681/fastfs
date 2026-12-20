@@ -471,18 +471,25 @@ export default function App() {
     return () => clearInterval(id);
   }, []);
 
-  // Watch active directory whenever currentPath changes.
+  const transferActiveRef = useRef(false);
   useEffect(() => {
-    if (!currentPath) return;
+    transferActiveRef.current = transferProgress !== null;
+  }, [transferProgress]);
+
+  // Watch active directory whenever currentPath changes (skip FUSE/GVFS MTP mounts).
+  useEffect(() => {
+    if (!currentPath || currentPath.includes("/gvfs/")) return;
     void invoke("watch_directory", { path: currentPath }).catch(() => {
       // Non-fatal if a virtual/permission-restricted path cannot be watched.
     });
   }, [currentPath]);
 
   // Listen to debounced `"fs-changed"` events and auto-refresh preserving scroll position.
+  // Paused during active copy/move transfers to avoid flooding WebKitGTK on 100k-file batches.
   useEffect(() => {
     let unlisten: (() => void) | null = null;
     void listen<string>("fs-changed", (event) => {
+      if (transferActiveRef.current) return;
       if (event.payload === currentPathRef.current) {
         void loadDirectory(currentPathRef.current, includeHiddenRef.current, false, true);
       }

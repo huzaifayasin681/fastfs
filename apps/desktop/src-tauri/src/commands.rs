@@ -13,9 +13,10 @@ use core_fs::{
     ArchiveReport, ConflictPolicy, ContentSearchResponse, CopyOptions, CopyReport, DiskSpaceInfo,
     DiskUsageReport, DuplicateReport, EngineInfo, FileEntry, IndexStats, ScanOptions, SearchIndex,
     SearchResponse, TransferProgress, analyze_disk_usage as core_analyze_disk_usage, batch_rename,
-    compress_to_zip, compute_sha256, copy_directory, decrypt_file, deduplicate_path,
-    delete_permanent, disk_space, encrypt_file, extract_archive, find_duplicates,
-    list_dir_immediate, move_path, scan_directory, search_file_contents as core_search_contents,
+    compress_to_zip, compute_sha256, copy_directory, copy_file_streaming, decrypt_file,
+    deduplicate_path, delete_permanent, disk_space, encrypt_file, extract_archive, find_duplicates,
+    is_single_threaded_mount, list_dir_immediate, move_path, scan_directory,
+    search_file_contents as core_search_contents,
 };
 use core_media::{
     ConvertOptions, ConvertReport, OutputImageFormat, convert_images_batch, images_to_pdf,
@@ -389,22 +390,62 @@ fn copy_items_sync(
                 break;
             }
         } else {
-            let bytes = fs::copy(&src_path, &dst_path)
-                .map_err(|e| format!("failed to copy {}: {e}", src_path.display()))?;
-            total_files_copied += 1;
-            total_bytes_copied += bytes;
-            progress_cb(TransferProgress {
-                files_copied: total_files_copied,
-                files_skipped: total_files_skipped,
-                total_files: total_files_copied,
-                bytes_copied: total_bytes_copied,
-                total_bytes: total_bytes_copied,
-                current_file: src_path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default(),
-                elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
-            });
+            let file_size = meta.len();
+            let file_name = src_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let force_stream =
+                is_single_threaded_mount(&src_path) || is_single_threaded_mount(&dst_path);
+            let mut last_emit_ms = 0u64;
+            let mut file_bytes_done = 0u64;
+            let base_bytes = total_bytes_copied;
+            let total_expected = base_bytes.saturating_add(file_size);
+
+            match copy_file_streaming(
+                &src_path,
+                &dst_path,
+                !force_stream,
+                force_stream,
+                Some(cancel_flag.as_ref()),
+                |chunk_bytes| {
+                    file_bytes_done += chunk_bytes;
+                    let now_ms = start.elapsed().as_millis() as u64;
+                    if now_ms.saturating_sub(last_emit_ms) >= 50 {
+                        last_emit_ms = now_ms;
+                        progress_cb(TransferProgress {
+                            files_copied: total_files_copied,
+                            files_skipped: total_files_skipped,
+                            total_files: total_files_copied + 1,
+                            bytes_copied: base_bytes + file_bytes_done,
+                            total_bytes: total_expected,
+                            current_file: file_name.clone(),
+                            elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+                        });
+                    }
+                },
+            ) {
+                Ok(bytes) => {
+                    total_files_copied += 1;
+                    total_bytes_copied += bytes;
+                    progress_cb(TransferProgress {
+                        files_copied: total_files_copied,
+                        files_skipped: total_files_skipped,
+                        total_files: total_files_copied,
+                        bytes_copied: total_bytes_copied,
+                        total_bytes: total_bytes_copied,
+                        current_file: file_name,
+                        elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                    cancelled = true;
+                    break;
+                }
+                Err(e) => {
+                    return Err(format!("failed to copy {}: {e}", src_path.display()));
+                }
+            }
         }
     }
 

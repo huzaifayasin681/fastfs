@@ -144,7 +144,9 @@ pub fn scan_directory(root: &Path, opts: &ScanOptions) -> Result<ScanResult> {
     validate_directory(root)?;
 
     let start = Instant::now();
-    let threads = if opts.threads == 0 {
+    let threads = if crate::copier::is_single_threaded_mount(root) {
+        1
+    } else if opts.threads == 0 {
         std::thread::available_parallelism()
             .map(usize::from)
             .unwrap_or(1)
