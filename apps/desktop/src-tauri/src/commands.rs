@@ -946,16 +946,21 @@ pub fn respond_incoming_transfer(
 pub async fn start_web_drop(
     shared_paths: Vec<String>,
     require_pin: Option<bool>,
+    current_dir: Option<String>,
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
 ) -> Result<WebDropInfo, String> {
     let want_pin = require_pin.unwrap_or(false);
     let path_bufs: Vec<PathBuf> = shared_paths.into_iter().map(PathBuf::from).collect();
+    let cur_dir_buf = current_dir
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
 
     if let Ok(mut guard) = state.web_drop.lock() {
         if let Some(ref handle) = *guard
             && handle.info().pin.is_some() == want_pin
         {
+            handle.set_current_dir(cur_dir_buf);
             return handle
                 .update_shared_paths(path_bufs)
                 .map_err(|e| e.to_string());
@@ -1006,6 +1011,7 @@ pub async fn start_web_drop(
                 .map_err(|e| e.to_string())?
         }
     };
+    handle.set_current_dir(cur_dir_buf);
 
     let info = handle.info();
     let mut rx = handle.subscribe();

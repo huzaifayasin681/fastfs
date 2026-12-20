@@ -1054,6 +1054,7 @@ export default function App() {
         const info = await invoke<WebDropInfo>("start_web_drop", {
           sharedPaths: paths,
           requirePin,
+          currentDir: currentPath || null,
         });
         setWebDropInfo(info);
         setWebDropModalOpen(true);
@@ -1061,7 +1062,7 @@ export default function App() {
         setErrorMsg(String(err));
       }
     },
-    [selectedEntries, webDropRequirePin],
+    [selectedEntries, webDropRequirePin, currentPath],
   );
 
   const handleUndo = useCallback(async () => {

@@ -76,6 +76,8 @@ struct WebDropState {
     pin: Option<String>,
     device_name: String,
     save_dir: PathBuf,
+    browse_root: PathBuf,
+    current_dir: RwLock<Option<PathBuf>>,
     shared_items: RwLock<Vec<SharedEntry>>,
     shared_text: RwLock<Option<String>>,
     event_tx: broadcast::Sender<WebDropEvent>,
@@ -117,6 +119,13 @@ impl WebDropHandle {
             *guard = entries;
         }
         Ok(self.info())
+    }
+
+    /// Updates the desktop's currently open directory so mobile can pick it as a one-tap destination.
+    pub fn set_current_dir(&self, dir: Option<PathBuf>) {
+        if let Ok(mut guard) = self.state.current_dir.write() {
+            *guard = dir;
+        }
     }
 
     /// Updates the text/clipboard snippet visible on connected phones.
@@ -283,6 +292,128 @@ fn escape_html(input: &str) -> String {
         .replace('\'', "&#39;")
 }
 
+/// Categorizes a filename into a type-based subfolder name (`Images`, `Videos`, `Audio`, `Documents`, `Archives`, `Other`).
+fn categorize_filename(name: &str) -> &'static str {
+    let ext = Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "jpg" | "jpeg" | "png" | "gif" | "webp" | "heic" | "heif" | "bmp" | "svg" | "ico"
+        | "tiff" | "tif" | "avif" | "raw" | "dng" => "Images",
+        "mp4" | "mkv" | "mov" | "avi" | "webm" | "m4v" | "3gp" | "flv" | "wmv" => "Videos",
+        "mp3" | "wav" | "flac" | "aac" | "ogg" | "m4a" | "opus" | "wma" => "Audio",
+        "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "txt" | "md" | "csv" | "rtf"
+        | "odt" | "ods" | "odp" | "epub" | "json" | "xml" | "yaml" | "yml" => "Documents",
+        "zip" | "tar" | "gz" | "tgz" | "xz" | "7z" | "rar" | "bz2" | "zst" | "apk" | "deb"
+        | "iso" => "Archives",
+        _ => "Other",
+    }
+}
+
+/// Computes the canonicalized safe root directory that mobile clients may browse and upload into.
+/// If `save_dir` resides under the user's `$HOME`, `$HOME` is used so Desktop/Documents/Downloads/etc.
+/// are reachable; otherwise `save_dir` itself is the root (keeping temp-dir tests strictly sandboxed).
+fn compute_browse_root(save_dir: &Path) -> PathBuf {
+    let canon_save = fs::canonicalize(save_dir).unwrap_or_else(|_| save_dir.to_path_buf());
+    if let Ok(home_str) = std::env::var("HOME")
+        && let Ok(canon_home) = fs::canonicalize(Path::new(&home_str))
+        && canon_save.starts_with(&canon_home)
+    {
+        return canon_home;
+    }
+    canon_save
+}
+
+/// Validates and resolves a client-supplied folder path strictly within `state.browse_root`.
+fn resolve_safe_folder(state: &WebDropState, requested: Option<&str>) -> Option<PathBuf> {
+    let raw = match requested.map(str::trim) {
+        Some(s) if !s.is_empty() => s,
+        _ => return Some(state.save_dir.clone()),
+    };
+
+    if raw.contains('\0') {
+        return None;
+    }
+
+    let candidate = Path::new(raw);
+    for comp in candidate.components() {
+        if matches!(comp, std::path::Component::ParentDir) {
+            return None;
+        }
+    }
+
+    let joined = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        state.browse_root.join(candidate)
+    };
+
+    let canon = fs::canonicalize(&joined).ok()?;
+    if !canon.starts_with(&state.browse_root) || !canon.is_dir() {
+        return None;
+    }
+    Some(canon)
+}
+
+#[derive(Serialize)]
+struct PresetLocation {
+    label: String,
+    path: String,
+}
+
+#[derive(Serialize)]
+struct DirEntryInfo {
+    name: String,
+    path: String,
+}
+
+#[derive(Serialize)]
+struct DirListResponse {
+    current: String,
+    parent: Option<String>,
+    root: String,
+    presets: Vec<PresetLocation>,
+    dirs: Vec<DirEntryInfo>,
+}
+
+fn build_destination_presets(state: &WebDropState) -> Vec<PresetLocation> {
+    let mut presets = Vec::new();
+    let mut seen = std::collections::HashSet::<PathBuf>::new();
+
+    let mut push_if_valid = |label: String, path: PathBuf| {
+        let canon = fs::canonicalize(&path).unwrap_or(path);
+        if canon.starts_with(&state.browse_root) && canon.is_dir() && seen.insert(canon.clone()) {
+            presets.push(PresetLocation {
+                label,
+                path: canon.to_string_lossy().into_owned(),
+            });
+        }
+    };
+
+    push_if_valid("FastFS Downloads".to_string(), state.save_dir.clone());
+
+    if let Ok(guard) = state.current_dir.read()
+        && let Some(ref cur) = *guard
+    {
+        let name = cur
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Current".to_string());
+        push_if_valid(format!("Open: {name}"), cur.clone());
+    }
+
+    for folder in ["Downloads", "Desktop", "Documents", "Pictures", "Videos"] {
+        let p = state.browse_root.join(folder);
+        if p.is_dir() {
+            push_if_valid(folder.to_string(), p);
+        }
+    }
+
+    presets
+}
+
 fn format_bytes_human(bytes: u64) -> String {
     if bytes == 0 {
         return "0 B".to_string();
@@ -363,6 +494,22 @@ fn render_mobile_page(state: &WebDropState) -> String {
   .imeta {{ font-size:11px; color:#8e8e93; margin-top:2px; }}
   .dl {{ font-size:12px; font-weight:500; color:#60a5fa; white-space:nowrap; }}
   .empty {{ font-size:13px; color:#8e8e93; text-align:center; padding:12px 4px; }}
+  .dest-box {{ background:#1e1e21; border:1px solid #333338; border-radius:8px; padding:10px 12px; margin-bottom:10px; }}
+  .dest-row {{ display:flex; align-items:center; justify-content:space-between; gap:8px; }}
+  .dest-path {{ font-size:12px; color:#ececee; font-weight:500; word-break:break-all; }}
+  .dest-sub {{ font-size:11px; color:#8e8e93; margin-top:2px; word-break:break-all; }}
+  .btn-sec {{ background:#2e2e33; color:#ececee; border:1px solid #3f3f46; border-radius:6px; padding:5px 10px; font-size:12px; font-weight:500; cursor:pointer; white-space:nowrap; }}
+  .chips {{ display:flex; flex-wrap:wrap; gap:6px; margin-top:8px; }}
+  .chip {{ background:#2a2a2f; color:#d4d4d8; border:1px solid #3f3f46; border-radius:14px; padding:4px 10px; font-size:11px; cursor:pointer; }}
+  .chip.active {{ background:#2563eb; border-color:#3b82f6; color:#fff; }}
+  .opt-row {{ display:flex; align-items:center; gap:8px; margin-top:8px; font-size:12px; color:#a1a1aa; cursor:pointer; user-select:none; }}
+  .browser {{ margin-top:10px; padding-top:10px; border-top:1px solid #333338; display:none; }}
+  .b-bar {{ display:flex; align-items:center; gap:6px; margin-bottom:8px; }}
+  .b-cur {{ flex:1; font-size:11px; color:#a1a1aa; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }}
+  .b-list {{ max-height:190px; overflow-y:auto; display:flex; flex-direction:column; gap:4px; margin-bottom:8px; }}
+  .b-item {{ display:flex; align-items:center; justify-content:space-between; padding:7px 10px; border-radius:6px; background:#252528; border:1px solid #333338; color:#ececee; font-size:12px; cursor:pointer; text-align:left; }}
+  .b-new {{ display:flex; gap:6px; margin-bottom:8px; }}
+  .b-input {{ flex:1; padding:6px 8px; border-radius:6px; background:#141416; border:1px solid #3f3f46; color:#ececee; font-size:12px; }}
 </style>
 </head>
 <body>
@@ -374,6 +521,33 @@ fn render_mobile_page(state: &WebDropState) -> String {
   <div class="card">
     <h2>Send to Computer</h2>
     {pin_card}
+    <div class="dest-box">
+      <div class="dest-row">
+        <div style="min-width:0">
+          <div style="font-size:11px;color:#8e8e93">Save location on computer</div>
+          <div id="destLabel" class="dest-path">FastFS Downloads</div>
+          <div id="destFullPath" class="dest-sub"></div>
+        </div>
+        <button class="btn-sec" type="button" id="browseBtn">Browse...</button>
+      </div>
+      <div id="presetChips" class="chips"></div>
+      <label class="opt-row">
+        <input id="organizeChk" type="checkbox" />
+        <span>Auto-organize into Images / Videos / Documents</span>
+      </label>
+      <div id="folderBrowser" class="browser">
+        <div class="b-bar">
+          <button class="btn-sec" type="button" id="upDirBtn">&#8593; Up</button>
+          <div id="browserCurPath" class="b-cur"></div>
+          <button class="btn" type="button" id="selectCurDirBtn" style="margin:0;padding:5px 10px;font-size:12px">Use Here</button>
+        </div>
+        <div class="b-new">
+          <input id="newFolderInput" class="b-input" type="text" placeholder="New folder name..." />
+          <button class="btn-sec" type="button" id="createFolderBtn">+ Folder</button>
+        </div>
+        <div id="browserList" class="b-list"></div>
+      </div>
+    </div>
     <div id="drop" class="drop">
       <div style="font-size:14px;color:#d4d4d8">Tap to choose photos, videos, or files</div>
       <button class="btn" type="button" id="pickBtn">Select Files</button>
@@ -437,6 +611,121 @@ fn render_mobile_page(state: &WebDropState) -> String {
   const pbar = document.getElementById('pbar');
   const pfill = document.getElementById('pfill');
   const statusEl = document.getElementById('status');
+  const destLabel = document.getElementById('destLabel');
+  const destFullPath = document.getElementById('destFullPath');
+  const presetChips = document.getElementById('presetChips');
+  const organizeChk = document.getElementById('organizeChk');
+  const browseBtn = document.getElementById('browseBtn');
+  const folderBrowser = document.getElementById('folderBrowser');
+  const browserCurPath = document.getElementById('browserCurPath');
+  const browserList = document.getElementById('browserList');
+  const upDirBtn = document.getElementById('upDirBtn');
+  const selectCurDirBtn = document.getElementById('selectCurDirBtn');
+  const newFolderInput = document.getElementById('newFolderInput');
+  const createFolderBtn = document.getElementById('createFolderBtn');
+
+  let selectedDestPath = '';
+  let selectedDestLabel = 'FastFS Downloads';
+  let browseCurPath = '';
+  let browseParentPath = null;
+  let presetsCache = [];
+
+  function pinHeaders() {{
+    const pinEl = document.getElementById('pinInput');
+    const h = {{}};
+    if (pinEl && pinEl.value.trim()) h['X-FastFS-Pin'] = pinEl.value.trim();
+    return h;
+  }}
+
+  function setDestination(path, label) {{
+    selectedDestPath = path || '';
+    selectedDestLabel = label || (path ? path.split('/').filter(Boolean).pop() || path : 'FastFS Downloads');
+    destLabel.textContent = selectedDestLabel;
+    destFullPath.textContent = selectedDestPath;
+    renderPresets();
+  }}
+
+  function renderPresets() {{
+    presetChips.innerHTML = '';
+    for (const p of presetsCache) {{
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'chip' + (selectedDestPath === p.path ? ' active' : '');
+      btn.textContent = p.label;
+      btn.onclick = () => {{
+        setDestination(p.path, p.label);
+        folderBrowser.style.display = 'none';
+      }};
+      presetChips.appendChild(btn);
+    }}
+  }}
+
+  async function loadDirs(targetPath) {{
+    const q = targetPath ? '?path=' + encodeURIComponent(targetPath) : '';
+    const res = await fetch('/{token}/dirs' + q, {{ headers: pinHeaders() }});
+    if (!res.ok) return;
+    const data = await res.json();
+    presetsCache = data.presets || [];
+    if (!selectedDestPath && presetsCache.length) {{
+      selectedDestPath = presetsCache[0].path;
+      selectedDestLabel = presetsCache[0].label;
+      destLabel.textContent = selectedDestLabel;
+      destFullPath.textContent = selectedDestPath;
+    }}
+    renderPresets();
+    browseCurPath = data.current;
+    browseParentPath = data.parent;
+    browserCurPath.textContent = data.current;
+    upDirBtn.disabled = !data.parent;
+    upDirBtn.style.opacity = data.parent ? '1' : '0.45';
+    browserList.innerHTML = '';
+    if (!data.dirs || !data.dirs.length) {{
+      const empty = document.createElement('div');
+      empty.className = 'empty';
+      empty.textContent = 'No subfolders here';
+      browserList.appendChild(empty);
+    }} else {{
+      for (const d of data.dirs) {{
+        const row = document.createElement('button');
+        row.type = 'button';
+        row.className = 'b-item';
+        row.innerHTML = '<span>&#128193; ' + d.name.replace(/</g, '&lt;') + '</span><span style="color:#8e8e93">&#8250;</span>';
+        row.onclick = () => loadDirs(d.path);
+        browserList.appendChild(row);
+      }}
+    }}
+  }}
+
+  browseBtn.onclick = () => {{
+    const open = folderBrowser.style.display === 'block';
+    folderBrowser.style.display = open ? 'none' : 'block';
+    if (!open) loadDirs(selectedDestPath || '');
+  }};
+  upDirBtn.onclick = () => {{ if (browseParentPath) loadDirs(browseParentPath); }};
+  selectCurDirBtn.onclick = () => {{
+    if (browseCurPath) {{
+      setDestination(browseCurPath, browseCurPath.split('/').filter(Boolean).pop() || browseCurPath);
+      folderBrowser.style.display = 'none';
+    }}
+  }};
+  createFolderBtn.onclick = async () => {{
+    const name = newFolderInput.value.trim();
+    if (!name || !browseCurPath) return;
+    const headers = Object.assign({{ 'Content-Type': 'application/json' }}, pinHeaders());
+    const res = await fetch('/{token}/mkdir', {{
+      method: 'POST',
+      headers,
+      body: JSON.stringify({{ parent: browseCurPath, name }})
+    }});
+    if (res.ok) {{
+      const created = await res.json();
+      newFolderInput.value = '';
+      setDestination(created.path, created.name);
+      loadDirs(created.path);
+    }}
+  }};
+  loadDirs('');
+
   document.getElementById('pickBtn').onclick = () => input.click();
   drop.onclick = (e) => {{ if (e.target.id !== 'pickBtn') input.click(); }};
   drop.ondragover = (e) => {{ e.preventDefault(); drop.classList.add('over'); }};
@@ -454,7 +743,9 @@ fn render_mobile_page(state: &WebDropState) -> String {
         const xhr = new XMLHttpRequest();
         const pinInput = document.getElementById('pinInput');
         const pinParam = pinInput ? '&pin=' + encodeURIComponent(pinInput.value.trim()) : '';
-        const url = '/{token}/upload-raw?name=' + encodeURIComponent(f.name) + pinParam;
+        const destParam = selectedDestPath ? '&dest=' + encodeURIComponent(selectedDestPath) : '';
+        const orgParam = organizeChk && organizeChk.checked ? '&organize=1' : '';
+        const url = '/{token}/upload-raw?name=' + encodeURIComponent(f.name) + destParam + orgParam + pinParam;
         const t0 = performance.now();
         xhr.open('PUT', url);
         if (pinInput && pinInput.value.trim()) xhr.setRequestHeader('X-FastFS-Pin', pinInput.value.trim());
@@ -487,7 +778,7 @@ fn render_mobile_page(state: &WebDropState) -> String {
       }}).catch(() => {{}});
     }}
     if (done === total) {{
-      statusEl.textContent = 'Uploaded ' + total + ' file(s) to {device}!';
+      statusEl.textContent = 'Uploaded ' + total + ' file(s) to ' + selectedDestLabel + '!';
       input.value = '';
     }}
   }}
@@ -521,10 +812,12 @@ struct UploadResponse {
 #[derive(Deserialize)]
 struct RawUploadQuery {
     name: Option<String>,
+    dest: Option<String>,
+    organize: Option<String>,
     pin: Option<String>,
 }
 
-/// High-speed raw binary streaming upload (`PUT /{token}/upload-raw?name=...`).
+/// High-speed raw binary streaming upload (`PUT /{token}/upload-raw?name=...&dest=...`).
 ///
 /// Bypasses `multipart/form-data` boundary scanning completely and buffers writes
 /// into a 1 MiB `BufWriter<TokioFile>` to eliminate per-chunk `spawn_blocking` stalls.
@@ -541,13 +834,25 @@ async fn handle_upload_raw(
     if !check_pin(&state, &headers, query.pin.as_deref()) {
         return (StatusCode::UNAUTHORIZED, "invalid PIN").into_response();
     }
-    if let Err(e) = fs::create_dir_all(&state.save_dir) {
-        return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
-    }
+
+    let Some(base_dir) = resolve_safe_folder(&state, query.dest.as_deref()) else {
+        return (StatusCode::FORBIDDEN, "invalid destination folder").into_response();
+    };
 
     let raw_name = query.name.unwrap_or_else(|| "upload.bin".to_string());
     let clean_name = sanitize_upload_filename(&raw_name);
-    let (dest_path, final_name) = deduplicate_save_path(&state.save_dir, &clean_name);
+    let organize = matches!(query.organize.as_deref(), Some("1" | "true" | "yes"));
+    let target_dir = if organize {
+        base_dir.join(categorize_filename(&clean_name))
+    } else {
+        base_dir
+    };
+
+    if let Err(e) = fs::create_dir_all(&target_dir) {
+        return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
+    }
+
+    let (dest_path, final_name) = deduplicate_save_path(&target_dir, &clean_name);
 
     let file = match TokioFile::create(&dest_path).await {
         Ok(f) => f,
@@ -602,13 +907,15 @@ async fn next_body_chunk(
 }
 
 #[derive(Deserialize)]
-struct PinQuery {
+struct UploadQuery {
+    dest: Option<String>,
+    organize: Option<String>,
     pin: Option<String>,
 }
 
 async fn handle_upload(
     AxumPath(token): AxumPath<String>,
-    Query(query): Query<PinQuery>,
+    Query(query): Query<UploadQuery>,
     headers: HeaderMap,
     State(state): State<Arc<WebDropState>>,
     mut multipart: Multipart,
@@ -619,7 +926,11 @@ async fn handle_upload(
     if !check_pin(&state, &headers, query.pin.as_deref()) {
         return (StatusCode::UNAUTHORIZED, "invalid PIN").into_response();
     }
-    if let Err(e) = fs::create_dir_all(&state.save_dir) {
+    let Some(base_dir) = resolve_safe_folder(&state, query.dest.as_deref()) else {
+        return (StatusCode::FORBIDDEN, "invalid destination folder").into_response();
+    };
+    let organize = matches!(query.organize.as_deref(), Some("1" | "true" | "yes"));
+    if let Err(e) = fs::create_dir_all(&base_dir) {
         return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
     }
 
@@ -628,7 +939,16 @@ async fn handle_upload(
     while let Ok(Some(mut field)) = multipart.next_field().await {
         let raw_name = field.file_name().unwrap_or("upload.bin").to_string();
         let clean_name = sanitize_upload_filename(&raw_name);
-        let (dest_path, final_name) = deduplicate_save_path(&state.save_dir, &clean_name);
+        let target_dir = if organize {
+            let sub = base_dir.join(categorize_filename(&clean_name));
+            if let Err(e) = fs::create_dir_all(&sub) {
+                return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
+            }
+            sub
+        } else {
+            base_dir.clone()
+        };
+        let (dest_path, final_name) = deduplicate_save_path(&target_dir, &clean_name);
 
         let file = match TokioFile::create(&dest_path).await {
             Ok(f) => f,
@@ -659,6 +979,117 @@ async fn handle_upload(
     }
 
     Json(UploadResponse { uploaded }).into_response()
+}
+
+#[derive(Deserialize)]
+struct PinQuery {
+    pin: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct DirListQuery {
+    path: Option<String>,
+    pin: Option<String>,
+}
+
+async fn handle_list_dirs(
+    AxumPath(token): AxumPath<String>,
+    Query(query): Query<DirListQuery>,
+    headers: HeaderMap,
+    State(state): State<Arc<WebDropState>>,
+) -> Response {
+    if token != state.token {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if !check_pin(&state, &headers, query.pin.as_deref()) {
+        return (StatusCode::UNAUTHORIZED, "invalid PIN").into_response();
+    }
+
+    let current = match query.path.as_deref().map(str::trim) {
+        Some(p) if !p.is_empty() => match resolve_safe_folder(&state, Some(p)) {
+            Some(valid) => valid,
+            None => return (StatusCode::FORBIDDEN, "folder outside allowed root").into_response(),
+        },
+        _ => state.browse_root.clone(),
+    };
+
+    let parent = if current == state.browse_root {
+        None
+    } else {
+        current
+            .parent()
+            .filter(|p| p.starts_with(&state.browse_root))
+            .map(|p| p.to_string_lossy().into_owned())
+    };
+
+    let mut dirs = Vec::new();
+    if let Ok(entries) = fs::read_dir(&current) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                continue;
+            }
+            let path = entry.path();
+            if path.is_dir() {
+                dirs.push(DirEntryInfo {
+                    name,
+                    path: path.to_string_lossy().into_owned(),
+                });
+            }
+        }
+    }
+    dirs.sort_by_key(|d| d.name.to_ascii_lowercase());
+
+    Json(DirListResponse {
+        current: current.to_string_lossy().into_owned(),
+        parent,
+        root: state.browse_root.to_string_lossy().into_owned(),
+        presets: build_destination_presets(&state),
+        dirs,
+    })
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct MkdirPayload {
+    parent: String,
+    name: String,
+}
+
+async fn handle_mkdir(
+    AxumPath(token): AxumPath<String>,
+    headers: HeaderMap,
+    State(state): State<Arc<WebDropState>>,
+    Json(payload): Json<MkdirPayload>,
+) -> Response {
+    if token != state.token {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if !check_pin(&state, &headers, None) {
+        return (StatusCode::UNAUTHORIZED, "invalid PIN").into_response();
+    }
+    let Some(parent) = resolve_safe_folder(&state, Some(&payload.parent)) else {
+        return (StatusCode::FORBIDDEN, "invalid parent folder").into_response();
+    };
+    let clean_name = payload.name.trim();
+    if clean_name.is_empty()
+        || clean_name == "."
+        || clean_name == ".."
+        || clean_name.contains(['/', '\\', '\0'])
+        || clean_name.chars().any(char::is_control)
+    {
+        return (StatusCode::BAD_REQUEST, "invalid folder name").into_response();
+    }
+    let target = parent.join(clean_name);
+    if let Err(e) = fs::create_dir_all(&target) {
+        return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
+    }
+    let canon = fs::canonicalize(&target).unwrap_or(target);
+    Json(DirEntryInfo {
+        name: clean_name.to_string(),
+        path: canon.to_string_lossy().into_owned(),
+    })
+    .into_response()
 }
 
 async fn handle_download(
@@ -878,12 +1309,16 @@ pub async fn start_web_drop_with_pin(
     let url = format!("http://{display_ip}:{actual_port}/{token}");
     let qr_svg = generate_qr_svg(&url)?;
 
+    let browse_root = compute_browse_root(&save_dir);
+    let canon_save_dir = fs::canonicalize(&save_dir).unwrap_or(save_dir);
     let (event_tx, _) = broadcast::channel::<WebDropEvent>(64);
     let state = Arc::new(WebDropState {
         token,
         pin,
         device_name,
-        save_dir,
+        save_dir: canon_save_dir,
+        browse_root,
+        current_dir: RwLock::new(None),
         shared_items: RwLock::new(build_shared_entries(&initial_shared_paths)),
         shared_text: RwLock::new(None),
         event_tx,
@@ -891,6 +1326,8 @@ pub async fn start_web_drop_with_pin(
 
     let router = Router::new()
         .route("/{token}", get(handle_index))
+        .route("/{token}/dirs", get(handle_list_dirs))
+        .route("/{token}/mkdir", post(handle_mkdir))
         .route("/{token}/upload", post(handle_upload))
         .route("/{token}/upload-raw", put(handle_upload_raw))
         .route("/{token}/download/{idx}", get(handle_download))
@@ -1129,6 +1566,83 @@ mod tests {
         let mut content = Vec::new();
         io::Read::read_to_end(&mut entry, &mut content).expect("read zip entry");
         assert_eq!(content, b"img-data-1");
+
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn web_drop_custom_destination_mkdir_organize_and_traversal_block() {
+        let save_tmp = TempDir::new().expect("save dir");
+        let existing_sub = save_tmp.path().join("Projects");
+        fs::create_dir_all(&existing_sub).expect("create Projects");
+
+        let handle = start_web_drop(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            0,
+            "DestHost".to_string(),
+            save_tmp.path().to_path_buf(),
+            vec![],
+        )
+        .await
+        .expect("start web_drop");
+        let info = handle.info();
+
+        // 1. List dirs -> contains "Projects"
+        let req_dirs = format!(
+            "GET /{}/dirs HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+            info.token
+        );
+        let (s_dirs, b_dirs) = raw_http_request(info.port, req_dirs.as_bytes()).await;
+        assert_eq!(s_dirs, 200);
+        let dirs_json: serde_json::Value = serde_json::from_slice(&b_dirs).expect("dirs json");
+        let dir_names: Vec<&str> = dirs_json["dirs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|d| d["name"].as_str())
+            .collect();
+        assert!(dir_names.contains(&"Projects"));
+
+        // 2. Create a new folder via POST /{token}/mkdir
+        let mkdir_body = serde_json::json!({
+            "parent": existing_sub.to_string_lossy(),
+            "name": "MobileUploads"
+        })
+        .to_string();
+        let req_mkdir = format!(
+            "POST /{}/mkdir HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{mkdir_body}",
+            info.token,
+            mkdir_body.len()
+        );
+        let (s_mk, _) = raw_http_request(info.port, req_mkdir.as_bytes()).await;
+        assert_eq!(s_mk, 200);
+        let created_dir = existing_sub.join("MobileUploads");
+        assert!(created_dir.is_dir());
+
+        // 3. Upload raw file into created_dir with organize=1 -> saved in MobileUploads/Images/shot.jpg
+        let payload = b"jpeg-bytes-here";
+        let dest_rel = "Projects/MobileUploads";
+        let req_put = format!(
+            "PUT /{}/upload-raw?name=shot.jpg&dest={dest_rel}&organize=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            info.token,
+            payload.len()
+        );
+        let mut full_put = req_put.into_bytes();
+        full_put.extend_from_slice(payload);
+        let (s_put, _) = raw_http_request(info.port, &full_put).await;
+        assert_eq!(s_put, 200);
+        assert_eq!(
+            fs::read(created_dir.join("Images/shot.jpg")).expect("organized image"),
+            payload
+        );
+
+        // 4. Traversal destination attempt (`../`) must be rejected with 403 Forbidden
+        let req_escape = format!(
+            "PUT /{}/upload-raw?name=hack.txt&dest=../../tmp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 4\r\nConnection: close\r\n\r\nevil",
+            info.token
+        );
+        let (s_esc, _) = raw_http_request(info.port, req_escape.as_bytes()).await;
+        assert_eq!(s_esc, 403);
 
         handle.shutdown();
     }
